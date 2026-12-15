@@ -88,6 +88,8 @@ async page => {
             '~~~xychart-beta', '  x-axis [a, b]', '  y-axis 0 --> 10', '  bar [1, 2]', '~~~'
         ].join('\n'));
         check(v1.engines.length === 6 && v1.engines.every(e => e === 'xmermaid') && v1.failures.length === 0, 'xmermaid 1.0 aliases: ' + JSON.stringify(v1));
+        const v1Sample = await preview('xmermaid.md');
+        check(v1Sample.engines.length === 6 && v1Sample.engines.every(e => e === 'xmermaid') && v1Sample.failures.length === 0, 'xmermaid 1.0 sample: ' + JSON.stringify(v1Sample));
         const side = page.locator('#ql-sections');
         const toggle = page.locator('#ql-outline button');
         await page.setViewportSize({width: 1000, height: 600});
