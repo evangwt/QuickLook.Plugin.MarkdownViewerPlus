@@ -1,0 +1,57 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Build static site
+        shell: bash
+        run: |
+          set -euo pipefail
+          SITE_URL="${{ steps.pages.outputs.base_url }}"
+          if [ -z "${SITE_URL}" ]; then SITE_URL="https://evangwt.github.io/QuickLook.Plugin.Markdown"; fi
+          SITE_URL="${SITE_URL%/}/"
+          REPO_URL="${{ github.server_url }}/${{ github.repository }}"
+          rm -rf _site
+          cp -R docs _site
+          find _site -type f \( -name '*.html' -o -name '*.xml' -o -name '*.txt' -o -name '*.md' \) -print0 \
+            | xargs -0 sed -i \
+              -e "s|https://evangwt.github.io/QuickLook.Plugin.Markdown/|${SITE_URL}|g" \
+              -e "s|https://github.com/evangwt/QuickLook.Plugin.Markdown|${REPO_URL}|g"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
