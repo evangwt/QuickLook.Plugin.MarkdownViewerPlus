@@ -1,0 +1,23 @@
+# Build output
+bin/
+obj/
+dist/
+output/
+*.qlplugin
+
+# Visual Studio / MSBuild
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.binlog
+*.log
+
+# Playwright CLI session data
+.playwright-cli/
+
+# Temporary and editor files
+*.tmp
+*.bak
+*~

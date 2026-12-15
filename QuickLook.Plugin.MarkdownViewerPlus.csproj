@@ -1,0 +1,77 @@
+<Project Sdk="Microsoft.NET.Sdk.WindowsDesktop">
+
+    <PropertyGroup>
+        <OutputType>Library</OutputType>
+        <TargetFramework>net462</TargetFramework>
+        <RootNamespace>QuickLook.Plugin.MarkdownViewerPlus</RootNamespace>
+        <AssemblyName>QuickLook.Plugin.MarkdownViewerPlus</AssemblyName>
+        <UseWPF>true</UseWPF>
+        <LangVersion>latest</LangVersion>
+        <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+        <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+        <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+        <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+        <EnableDefaultPageItems>true</EnableDefaultPageItems>
+        <QuickLookDir Condition="'$(QuickLookDir)' == ''">$(LocalAppData)\Programs\QuickLook</QuickLookDir>
+        <DefaultItemExcludes>$(DefaultItemExcludes);Dependencies\**;tests\**;output\**</DefaultItemExcludes>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
+        <DebugSymbols>true</DebugSymbols>
+        <DebugType>full</DebugType>
+        <Optimize>false</Optimize>
+        <OutputPath>bin\Debug\</OutputPath>
+        <DefineConstants>DEBUG;TRACE</DefineConstants>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+        <DebugType>pdbonly</DebugType>
+        <Optimize>true</Optimize>
+        <OutputPath>bin\Release\</OutputPath>
+        <DefineConstants>TRACE</DefineConstants>
+    </PropertyGroup>
+
+    <!-- NuGet Packages -->
+    <ItemGroup>
+        <PackageReference Include="UTF.Unknown" Version="2.6.0">
+            <PrivateAssets>all</PrivateAssets>
+        </PackageReference>
+        <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3912.50">
+            <PrivateAssets>all</PrivateAssets>
+        </PackageReference>
+    </ItemGroup>
+
+    <!-- WPF References -->
+    <ItemGroup>
+        <Reference Include="WindowsBase" />
+        <Reference Include="PresentationCore" />
+        <Reference Include="PresentationFramework" />
+        <Reference Include="System.Xaml" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <Reference Include="QuickLook.Common">
+            <HintPath>$(QuickLookDir)\QuickLook.Common.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
+    </ItemGroup>
+    <Target Name="CheckQuickLook" BeforeTargets="ResolveAssemblyReferences"
+            Condition="!Exists('$(QuickLookDir)\QuickLook.Common.dll')">
+        <Error Text="QuickLook.Common.dll not found. Set -p:QuickLookDir=... to your QuickLook installation directory." />
+    </Target>
+
+    <!-- Embedded Resources -->
+    <ItemGroup>
+        <EmbeddedResource Include="Resources\**\*" WithCulture="false">
+            <LogicalName>QuickLook.Plugin.MarkdownViewerPlus.Resources.%(RecursiveDir)%(Filename)%(Extension)</LogicalName>
+        </EmbeddedResource>
+    </ItemGroup>
+
+    <!-- Plugin Metadata -->
+    <ItemGroup>
+        <None Include="QuickLook.Plugin.Metadata.config">
+            <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+        </None>
+    </ItemGroup>
+
+</Project>
