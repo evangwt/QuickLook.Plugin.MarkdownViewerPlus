@@ -219,7 +219,17 @@
         class: 'classDiagram', classdiagram: 'classDiagram',
         state: 'stateDiagram-v2', statediagram: 'stateDiagram', 'statediagram-v2': 'stateDiagram-v2',
         er: 'erDiagram', erdiagram: 'erDiagram', gitgraph: 'gitGraph', journey: 'journey',
-        gantt: 'gantt', pie: 'pie', timeline: 'timeline', mindmap: 'mindmap'
+        gantt: 'gantt', pie: 'pie', timeline: 'timeline', mindmap: 'mindmap',
+        quadrant: 'quadrantChart', quadrantchart: 'quadrantChart',
+        requirement: 'requirementDiagram', requirementdiagram: 'requirementDiagram',
+        c4: 'C4Context', c4context: 'C4Context', c4container: 'C4Container',
+        c4component: 'C4Component', c4dynamic: 'C4Dynamic', c4deployment: 'C4Deployment',
+        zenuml: 'zenuml', sankey: 'sankey-beta', 'sankey-beta': 'sankey-beta',
+        xychart: 'xychart-beta', 'xychart-beta': 'xychart-beta',
+        block: 'block-beta', 'block-beta': 'block-beta',
+        packet: 'packet-beta', 'packet-beta': 'packet-beta', kanban: 'kanban',
+        architecture: 'architecture-beta', 'architecture-beta': 'architecture-beta',
+        radar: 'radar-beta', 'radar-beta': 'radar-beta'
     };
 
     function diagramSource(lib, text, lang) {
@@ -259,7 +269,7 @@
                 const { svg, diagramType } = await renderer.renderToSVGElement(source, { securityLevel: 'strict' });
                 fitSvg(svg, scratch);
                 primary = { svg, engine: 'xmermaid' };
-                // 0.4.3 simplifies class members, ER cardinalities, state markers, branches and date axes.
+                // Prefer Mermaid.js for these families when it can give a richer layout; xmermaid remains the fallback.
                 if (!['gitgraph', 'timeline', 'class', 'gantt', 'er', 'state'].includes(diagramType)) return primary;
             } catch (error) {
                 if (error.diagnostics?.some(item => item.code.startsWith('security_blocked_'))) throw error;

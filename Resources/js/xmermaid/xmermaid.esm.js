@@ -471,7 +471,11 @@ function computeBezierPath(waypoints, fromBounds, toBounds, gap, arrowSize, from
         const dy = targetBoundary.y - start.y;
         const dist = Math.sqrt(dx * dx + dy * dy);
         const tension = Math.min(dist * 0.4, 50);
-        const isVertical = Math.abs(dy) >= Math.abs(dx);
+        // A wide rectangle can be entered through its top even if |dx| > |dy|.
+        // End tangent must be normal to that side, not parallel to its edge.
+        const face = terminalAngleAtTargetBoundary(targetBoundary, toBounds, Math.atan2(dy, dx));
+        const isVertical = (toShape === 'Rectangle' || toShape === 'RoundedRect')
+            ? Math.abs(Math.sin(face)) > .5 : Math.abs(dy) >= Math.abs(dx);
         let cp1x, cp1y, cp2x, cp2y;
         if (isVertical) {
             cp1x = start.x;
@@ -740,6 +744,445 @@ function computeArrowPoints(tip, angle, size, style) {
     }
     // filled / triangle: full triangle
     return `${p1.x},${p1.y} ${tip.x},${tip.y} ${p2.x},${p2.y}`;
+}
+
+// A plain Block cell may have just 20 px of breathing space. Cutting the
+// normal gap from both ends can leave the shaft pointing back at its source.
+// Only redraw *entire* unambiguous groups of adjacent sibling links.
+function shortBlockPaths(blocks, edges, nodes, theme) {
+    const paths = new Map();
+    const siblings = new Map();
+    function collect(cells) {
+        for (const b of cells) {
+            siblings.set(b.id, siblings.has(b.id) || b.children?.length ? null : cells);
+            if (b.children?.length)
+                collect(b.children);
+        }
+    }
+    collect(blocks);
+    const pairs = new Map();
+    edges.forEach(({ from, to }, index) => {
+        if (from === to || !siblings.get(from) || siblings.get(from) !== siblings.get(to))
+            return;
+        const key = JSON.stringify(from < to ? [from, to] : [to, from]);
+        const indices = pairs.get(key) ?? [];
+        indices.push(index);
+        pairs.set(key, indices);
+    });
+    const size = theme.arrowSize;
+    const gap = theme.edgeGap;
+    if (!(size > 0 && gap >= 0 && Number.isFinite(gap)))
+        return paths;
+    const axial = ['cross', 'circle'].includes(theme.arrowStyle) ? size : size * Math.cos(Math.PI / 6);
+    for (const indices of pairs.values()) {
+        if (indices.length > 2 || !indices.every(index => {
+            const e = edges[index];
+            return e.style === 'arrow' && !e.label && !e.label_lines?.length &&
+                !e.label_position && !e.label_anchor && !e.end_marker && !e.start_marker &&
+                !e.source_boundary && !e.target_boundary && !e.path_end &&
+                !e.source_group && !e.target_group && !e.stroke_width && !e.stroke_dasharray &&
+                e.geometry_version !== 2 && e.waypoints.length === 2 &&
+                [e.from, e.to].every((id, i) => {
+                    const c = nodes.get(id)?.center;
+                    return c && c.x === e.waypoints[i].x && c.y === e.waypoints[i].y;
+                });
+        }))
+            continue;
+        const first = edges[indices[0]];
+        const a = nodes.get(first.from);
+        const b = nodes.get(first.to);
+        const vertical = a.center.x === b.center.x;
+        if (!vertical && a.center.y !== b.center.y)
+            continue;
+        const main = vertical ? 'y' : 'x';
+        const side = vertical ? 'x' : 'y';
+        const length = vertical ? 'height' : 'width';
+        const span = vertical ? 'width' : 'height';
+        const distance = Math.abs(a.center[main] - b.center[main])
+            - (a.bounds[length] + b.bounds[length]) / 2;
+        // The parser's adjacent leaves are separated by exactly one grid gap.
+        if (Math.abs(distance - 20) > 1e-6 || distance < axial + 6)
+            continue;
+        const offset = indices.length === 2 ? (size + 4) / 2 : 0;
+        if (offset + size / 2 + 3 > Math.min(a.bounds[span], b.bounds[span]) / 2)
+            continue;
+        const margin = Math.min(gap, (distance - axial - 4) / 2);
+        if (!offset && margin === gap)
+            continue;
+        indices.forEach((index, lane) => {
+            const source = nodes.get(edges[index].from);
+            const target = nodes.get(edges[index].to);
+            const direction = Math.sign(target.center[main] - source.center[main]);
+            const at = source.center[side] + (lane === 0 ? -offset : offset);
+            const point = (v) => vertical ? { x: at, y: v } : { x: v, y: at };
+            const start = point(source.center[main] + direction * (source.bounds[length] / 2 + margin));
+            const end = point(target.center[main] - direction * target.bounds[length] / 2);
+            const angle = Math.atan2(end.y - start.y, end.x - start.x);
+            const marker = computeArrowPlacement(end, angle, size, margin, theme.arrowStyle);
+            paths.set(index, {
+                ...marker, arrowAngle: angle, startAngle: angle, pathStart: start,
+                path: 'M ' + start.x + ' ' + start.y + ' L ' + marker.pathEnd.x + ' ' + marker.pathEnd.y,
+            });
+        });
+    }
+    return paths;
+}
+
+const distance = (a, b) => Math.hypot(b.x - a.x, b.y - a.y);
+const angle = (a, b) => Math.atan2(b.y - a.y, b.x - a.x);
+const mix = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+const box = (center, size) => ({
+    x: center.x - size.width / 2, y: center.y - size.height / 2, ...size,
+});
+const overlaps = (a, b, gap = 2) => a.x < b.x + b.width + gap && b.x < a.x + a.width + gap
+    && a.y < b.y + b.height + gap && b.y < a.y + a.height + gap;
+function paintedBounds(n) {
+    const b = n.bounds;
+    if (n.shape === 'Circle' || n.shape === 'DoubleCircle') {
+        const side = Math.min(b.width, b.height);
+        return box(n.center, { width: side, height: side });
+    }
+    if (n.shape === 'Bar')
+        return box(n.center, { width: b.width, height: 10 });
+    return b;
+}
+function strokeWidth(e) {
+    const w = parseFloat(e.stroke_width ?? '');
+    return Number.isFinite(w) && w > 0 ? w : e.style === 'thick' ? 3 : 1.5;
+}
+// Explicit UML and flowchart decorations use a center-based glyph. A themed
+// arrow uses a tip-based glyph. Mixing these conventions buries half the
+// glyph in the node, particularly on dotted lines and bidirectional links.
+function endpoints(edge, theme, source, target, start, end) {
+    const { edgeGap, arrowSize } = theme;
+    function marker(p, direction, kind) {
+        if (!kind || kind.startsWith('crow_'))
+            return { anchor: p, shaft: p };
+        const half = arrowSize / 2;
+        const offset = (length) => ({
+            x: p.x + Math.cos(direction) * length, y: p.y + Math.sin(direction) * length,
+        });
+        const back = kind === 'cross' ? 0 : kind === 'circle' || kind === 'diamond' ? half : half * Math.cos(Math.PI / 6);
+        return { anchor: offset(edgeGap + half), shaft: offset(edgeGap + half + Math.max(0, back - strokeWidth(edge) / 2)) };
+    }
+    const a = marker(source, start, edge.start_marker);
+    const z = marker(target, end + Math.PI, edge.end_marker);
+    const placement = edge.style === 'arrow' && !edge.end_marker
+        ? computeArrowPlacement(target, end, arrowSize, edgeGap, theme.arrowStyle, strokeWidth(edge))
+        : { arrowTip: target, arrowAnchor: z.anchor, pathEnd: z.shaft };
+    return { ...placement, arrowAngle: end, startAngle: start, pathStart: a.anchor, shaftStart: a.shaft };
+}
+// Only the renderer's own M/L/H/V/C commands enter here. Do not rely on
+// getBBox or getPointAtLength: rendering must work before SVG attachment.
+function trace(path) {
+    const parts = path.split(/\s+/);
+    const out = [];
+    let i = 0;
+    const point = () => ({ x: Number(parts[i++]), y: Number(parts[i++]) });
+    while (i < parts.length) {
+        const prev = out.at(-1);
+        switch (parts[i++]) {
+            case 'M':
+            case 'L':
+                out.push(point());
+                break;
+            case 'H':
+                out.push({ x: Number(parts[i++]), y: prev.y });
+                break;
+            case 'V':
+                out.push({ y: Number(parts[i++]), x: prev.x });
+                break;
+            case 'C': {
+                const a = point(), b = point(), c = point();
+                for (let j = 1; j <= 16; j++) {
+                    const t = j / 16, q = mix(a, b, t);
+                    out.push(mix(mix(mix(prev, a, t), q, t), mix(q, mix(b, c, t), t), t));
+                }
+                break;
+            }
+            default: return [];
+        }
+    }
+    return out;
+}
+// Slab intersection, so a long horizontal/vertical leg cannot jump over a
+// narrow obstacle. Negative padding ignores contact at the exact port.
+function intersects(points, b, pad = 0) {
+    for (let i = 1; i < points.length; i++) {
+        const a = points[i - 1], z = points[i];
+        let lo = 0, hi = 1;
+        for (const dim of ['x', 'y']) {
+            const min = b[dim] - pad, max = b[dim] + (dim === 'x' ? b.width : b.height) + pad;
+            const delta = z[dim] - a[dim];
+            if (Math.abs(delta) < 1e-6) {
+                if (a[dim] < min || a[dim] > max) {
+                    hi = -1;
+                    break;
+                }
+            }
+            else {
+                const f = (min - a[dim]) / delta, g = (max - a[dim]) / delta;
+                lo = Math.max(lo, Math.min(f, g));
+                hi = Math.min(hi, Math.max(f, g));
+            }
+        }
+        if (lo <= hi)
+            return true;
+    }
+    return false;
+}
+function rounded(points, theme) {
+    const xy = (p) => p.x + ' ' + p.y;
+    let d = 'M ' + xy(points[0]);
+    for (let i = 1; i < points.length; i++) {
+        const a = points[i - 1], p = points[i], b = points[i + 1];
+        if (theme.curveStyle === 'bezier' && b) {
+            const r = Math.min(10, distance(p, a) / 2.2, distance(p, b) / 2.2);
+            d += ' L ' + xy(mix(p, a, r / distance(p, a))) + ' Q ' + xy(p) + ' ' + xy(mix(p, b, r / distance(p, b)));
+        }
+        else if (theme.curveStyle === 'straight')
+            d += ' L ' + xy(p);
+        else
+            d += Math.abs(a.x - p.x) < 1e-6 ? ' V ' + p.y : ' H ' + p.x;
+    }
+    return d;
+}
+// Local, deterministic repair. Untouched layouts retain their original
+// geometry. Prefer a short clear channel, then a wider outside rail.
+class EdgeLanes {
+    nodes;
+    theme;
+    family;
+    tracks = [];
+    obstacles;
+    frames = new Map();
+    active;
+    constructor(nodes, theme, titles, count, family = '') {
+        this.nodes = nodes;
+        this.theme = theme;
+        this.family = family;
+        for (const n of nodes.values())
+            if (!n.hidden)
+                this.frames.set(n.id, paintedBounds(n));
+        this.obstacles = [...this.frames.values(), ...titles];
+        // Bound the interactive search on very large input; simple geometry and
+        // explicit endpoint fixes still apply without an unbounded graph search.
+        this.active = count <= 240 && this.obstacles.length <= 240;
+    }
+    reserve(edge, path) {
+        if (this.active)
+            this.tracks.push({ edge, points: trace(path.path) });
+    }
+    fit(svg) {
+        const w = Number(svg.getAttribute('width')), h = Number(svg.getAttribute('height'));
+        let x = 0, y = 0, right = w, bottom = h;
+        const pad = 8 + this.theme.arrowSize / 2;
+        function extend(p) {
+            x = Math.min(x, Math.floor(p.x - pad));
+            y = Math.min(y, Math.floor(p.y - pad));
+            right = Math.max(right, Math.ceil(p.x + pad));
+            bottom = Math.max(bottom, Math.ceil(p.y + pad));
+        }
+        for (const track of this.tracks) {
+            track.points.forEach(extend);
+            if (track.label) {
+                const r = track.label;
+                extend(r);
+                extend({ x: r.x + r.width, y: r.y + r.height });
+            }
+        }
+        if (!x && !y && right === w && bottom === h)
+            return;
+        svg.setAttribute('viewBox', [x, y, right - x, bottom - y].join(' '));
+        svg.setAttribute('width', String(right - x));
+        svg.setAttribute('height', String(bottom - y));
+    }
+    labelAt(points, size, preferred, sharedSource) {
+        const fits = (r) => !this.obstacles.some(b => overlaps(r, b))
+            && !this.tracks.some(t => (t.label && overlaps(r, t.label)) || (sharedSource !== t.edge.from && intersects(t.points, r, 1)));
+        if (preferred) {
+            const r = box(preferred, size);
+            if (intersects(points, r, -1) && fits(r))
+                return r;
+        }
+        const candidates = [];
+        let len = 0;
+        const lengths = points.map((p, i) => i ? distance(p, points[i - 1]) : 0);
+        const half = lengths.reduce((a, b) => a + b, 0) / 2;
+        for (let i = 1; i < points.length; i++) {
+            const n = Math.min(24, Math.max(1, Math.ceil(lengths[i] / 16)));
+            for (let j = 0; j < n; j++) {
+                const f = (j + .5) / n;
+                const r = box(mix(points[i - 1], points[i], f), size);
+                candidates.push({ r, cost: Math.abs(len + f * lengths[i] - half) });
+            }
+            len += lengths[i];
+        }
+        return candidates.sort((a, b) => a.cost - b.cost).find(c => fits(c.r))?.r;
+    }
+    route(edge, base, size) {
+        const source = this.frames.get(edge.from), target = this.frames.get(edge.to);
+        const preferred = edge.label_anchor ?? edge.label_position;
+        if (!source || !target || edge.source_group || edge.target_group || edge.style === 'invisible'
+            || !edge.geometry_version || (edge.geometry_version === 1 && edge.source_boundary))
+            return { path: base };
+        let points = trace(base.path);
+        if (points.length < 2)
+            return { path: base };
+        const self = edge.from === edge.to;
+        const remember = (path, label) => {
+            if (this.active)
+                this.tracks.push({ edge, points, label });
+            return { path, label: label && { x: label.x + label.width / 2, y: label.y + label.height / 2 } };
+        };
+        if (!this.active && !self)
+            return { path: base };
+        const duplicate = this.tracks.some(t => (t.edge.from === edge.from && t.edge.to === edge.to)
+            || (t.edge.from === edge.to && t.edge.to === edge.from));
+        const blocked = (p) => this.obstacles.some(b => intersects(p, b, b === source || b === target ? -0.75 : 4))
+            || this.tracks.some(t => t.label && intersects(p, t.label, 2));
+        // Caller-specified geometry may deliberately live outside node space.
+        // Don't reinterpret a detached custom route as an ordinary graph edge.
+        const outOfFrame = (p, b) => p.x < b.x - 1 || p.y < b.y - 1 || p.x > b.x + b.width + 1 || p.y > b.y + b.height + 1;
+        if ((edge.source_boundary && outOfFrame(edge.source_boundary, this.nodes.get(edge.from).bounds))
+            || (edge.target_boundary && outOfFrame(edge.target_boundary, this.nodes.get(edge.to).bounds)))
+            return { path: base };
+        const unrelated = this.obstacles.some(b => b !== source && b !== target && intersects(points, b, 4));
+        if (!self && !duplicate && !size && !unrelated && edge.waypoints.length === 2
+            && this.frames.size === 2)
+            return remember(base);
+        if (this.family === 'architecture' && size && !unrelated && !self)
+            return remember(base, size && preferred ? box(preferred, size) : undefined);
+        // A shared fork trunk in step mode carries all branch captions.
+        const shared = !edge.start_marker && this.theme.curveStyle === 'step' && !duplicate && edge.waypoints.length === 2
+            && Math.abs(points[0].x - points.at(-1).x) > 1 && Math.abs(points[0].y - points.at(-1).y) > 1
+            ? edge.from : undefined;
+        const originalLabel = size && this.labelAt(points, size, preferred, shared);
+        // Arrow wings can enter the face on acute diagonals even when the
+        // shaft clears it. Re-route only a decoration that actually intrudes.
+        const markerCutsFrame = (p, direction, rect) => {
+            const wing = (d) => ({
+                x: p.x - Math.cos(direction + d) * this.theme.arrowSize,
+                y: p.y - Math.sin(direction + d) * this.theme.arrowSize,
+            });
+            return intersects([wing(-Math.PI / 6), p, wing(Math.PI / 6)], rect, .5);
+        };
+        const cutsTarget = edge.style === 'arrow' && !edge.end_marker
+            && markerCutsFrame(base.arrowTip, base.arrowAngle, target);
+        if (!self && !duplicate && !cutsTarget && !blocked(points) && (!size || originalLabel))
+            return remember(base, originalLabel);
+        let best;
+        const clearance = Math.max(24, this.theme.edgeGap + this.theme.arrowSize + 6);
+        const consider = (route) => {
+            const last = route.length - 1;
+            let cost = 16 * (last - 1);
+            for (let i = 1; i <= last; i++) {
+                const d = distance(route[i - 1], route[i]);
+                if (d < (i === 1 || i === last ? clearance : 8))
+                    return;
+                cost += d;
+            }
+            if ((best && cost >= best.cost) || blocked(route))
+                return;
+            for (const track of this.tracks) {
+                // Penalize shared shafts, not a single point where edges meet.
+                for (let i = 1; i < route.length; i++) {
+                    const p = route[i - 1], q = route[i], x = Math.min(p.x, q.x), y = Math.min(p.y, q.y);
+                    const rail = { x, y, width: Math.abs(p.x - q.x), height: Math.abs(p.y - q.y) };
+                    if (!intersects(track.points, rail, 3))
+                        continue;
+                    const middle = mix(p, q, .5);
+                    cost += intersects(track.points, box(middle, { width: 8, height: 8 })) ? 180 : 26;
+                }
+            }
+            if (best && cost >= best.cost)
+                return;
+            const label = size && this.labelAt(route, size);
+            if (size && !label)
+                cost += 5000;
+            if (!best || cost < best.cost)
+                best = { cost, route, label };
+        };
+        const center = (b) => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 });
+        const a = center(source), z = center(target);
+        for (const dim of ['x', 'y']) {
+            const across = dim === 'x' ? 'y' : 'x';
+            const length = dim === 'x' ? 'width' : 'height';
+            for (const side of [1, -1]) {
+                const port = { ...a, [dim]: a[dim] + side * source[length] / 2 };
+                if (self) {
+                    for (const turn of [-1, 1]) {
+                        const end = { ...a, [across]: a[across] + turn * source[dim === 'x' ? 'height' : 'width'] / 2 };
+                        for (const gap of [clearance + 6, clearance + 32]) {
+                            const out = { ...port, [dim]: port[dim] + side * gap };
+                            const back = { ...end, [across]: end[across] + turn * gap };
+                            consider([port, out, { ...out, [across]: back[across] }, back, end]);
+                        }
+                    }
+                    continue;
+                }
+                const laneEnd = (sign) => ({ ...z, [dim]: z[dim] + sign * target[length] / 2 });
+                const dst = laneEnd(side);
+                for (const gap of [clearance + 2, clearance + 24, clearance + 48]) {
+                    const lane = side * Math.max(side * port[dim], side * dst[dim]) + side * gap;
+                    consider([port, { ...port, [dim]: lane }, { ...dst, [dim]: lane }, dst]);
+                }
+                // Facing ports: use the clear strip between the two ranks.
+                const end = laneEnd(-side);
+                if (side * (end[dim] - port[dim]) >= 2 * clearance) {
+                    const lane = (port[dim] + end[dim]) / 2;
+                    consider([port, { ...port, [dim]: lane }, { ...end, [dim]: lane }, end]);
+                }
+                if (side * (z[dim] - port[dim]) > clearance) {
+                    const near = Math.sign(a[across] - z[across]);
+                    const to = { ...z, [across]: z[across] + near * target[dim === 'x' ? 'height' : 'width'] / 2 };
+                    if (near * (a[across] - to[across]) > clearance)
+                        consider([port, { ...port, [dim]: z[dim] }, to]);
+                }
+            }
+        }
+        // A U or L detour cannot leave a tight column if both horizontal
+        // exits are occupied. Bridge two short port stubs through an open
+        // inter-rank gutter. Try only the nearest unique gutters per axis.
+        if ((!best || (size && !best.label)) && !self) {
+            for (const dim of ['x', 'y']) {
+                const across = dim === 'x' ? 'y' : 'x';
+                const span = dim === 'x' ? 'width' : 'height';
+                const breadth = dim === 'x' ? 'height' : 'width';
+                const rails = new Set();
+                for (const b of this.obstacles) {
+                    rails.add(b[across] - 8);
+                    rails.add(b[across] + b[breadth] + 8);
+                    rails.add(b[across] - 16);
+                    rails.add(b[across] + b[breadth] + 16);
+                }
+                const score = (v) => Math.abs(v - a[across]) + Math.abs(v - z[across]);
+                const ordered = [...rails].sort((u, v) => score(u) - score(v)).slice(0, 30);
+                for (const side of [-1, 1]) {
+                    const start = { ...a, [dim]: a[dim] + side * source[span] / 2 };
+                    for (const dest of [-1, 1]) {
+                        const end = { ...z, [dim]: z[dim] + dest * target[span] / 2 };
+                        for (const gap of [clearance, clearance + 12]) {
+                            const from = { ...start, [dim]: start[dim] + side * gap };
+                            const to = { ...end, [dim]: end[dim] + dest * gap };
+                            if (blocked([start, from]) || blocked([to, end]))
+                                continue;
+                            for (const line of ordered) {
+                                consider([start, from, { ...from, [across]: line }, { ...to, [across]: line }, to, end]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!best)
+            return remember(base, originalLabel);
+        const { route, label } = best;
+        const last = route.length - 1;
+        const ends = endpoints(edge, this.theme, route[0], route[last], angle(route[0], route[1]), angle(route[last - 1], route[last]));
+        points = [ends.shaftStart, ...route.slice(1, last), ends.pathEnd];
+        return remember({ ...ends, path: rounded(points, this.theme) }, label);
+    }
 }
 
 var icons = {
@@ -4217,9 +4660,6 @@ function flowAxisBoundary(bounds, angle, end) {
     const targetX = forward ? bounds.x : bounds.x + bounds.width;
     return { x: end === 'source' ? sourceX : targetX, y: centerY };
 }
-function moveAlong(point, angle, distance) {
-    return { x: point.x + Math.cos(angle) * distance, y: point.y + Math.sin(angle) * distance };
-}
 /**
  * How far a group box extends past its outermost member: the container
  * padding at the sides, the title strip above, and the caption band below.
@@ -4262,7 +4702,7 @@ class SVGRenderer {
     setTheme(theme) {
         this.theme = { ...DEFAULT_THEME, ...theme };
     }
-    render(layout) {
+    render(layout, diagramType) {
         const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
         svg.setAttribute('width', String(layout.dimensions.width));
         svg.setAttribute('height', String(layout.dimensions.height));
@@ -4389,16 +4829,34 @@ class SVGRenderer {
         for (const node of layout.nodes) {
             nodeMap.set(node.id, node);
         }
-        // Render edges first (behind nodes)
+        // Only reserve the title: members must connect through the border.
+        const titles = (layout.subgraph_boxes ?? []).filter(b => b.label).map(b => ({
+            x: b.bounds.x + 10, y: b.bounds.y + 4,
+            width: this.measureText(b.label, this.theme.fontSize) + (b.icon?.bounds.width ?? 0) + 10, height: 20,
+        }));
+        const lanes = new EdgeLanes(nodeMap, this.theme, titles, layout.edges.length, diagramType);
         for (const edge of layout.edges) {
-            const group = this.renderEdge(edge, nodeMap);
+            // Ordered subtrees occupy separate rows; use their facing ports,
+            // not a vertical tangent that cuts through another sibling.
+            let directed = edge;
+            if (diagramType === 'treeview' || diagramType === 'mindmap') {
+                const a = nodeMap.get(edge.from), b = nodeMap.get(edge.to);
+                if (a && b && a.center.x < b.center.x) {
+                    const source = flowAxisBoundary(paintedBounds(a), 0, 'source');
+                    const target = flowAxisBoundary(paintedBounds(b), 0, 'target');
+                    directed = { ...edge, source_boundary: source, target_boundary: target,
+                        final_tangent_angle: Math.atan2(target.y - source.y, target.x - source.x) };
+                }
+            }
+            const group = this.renderEdge(directed, nodeMap, lanes);
             svg.appendChild(group);
         }
+        lanes.fit(svg);
         // Render nodes on top (hidden nodes only exist for edge geometry)
         for (const node of layout.nodes) {
             if (node.hidden)
                 continue;
-            const group = this.renderNode(node);
+            const group = this.renderNode(node, diagramType === 'gantt' && node.shape === 'Diamond');
             svg.appendChild(group);
         }
         return svg;
@@ -4414,29 +4872,40 @@ class SVGRenderer {
             this.paintLabelLines(title, layout.pie_title, { x: layout.dimensions.width / 2, y: 30 }, this.theme.fontSize + 4);
             svg.appendChild(title);
         }
-        const cx = layout.dimensions.width / 2;
+        const slices = layout.pie_slices ?? [];
+        const caption = (s) => s.label + ': ' + s.value;
+        const legendWidth = layout.pie_show_data ? slices.reduce((max, s) => Math.max(max, ...caption(s).split('\n').map(l => this.measureText(l, this.theme.fontSize - 1) + 48)), 154) : 0;
+        const legendX = Math.max(220, layout.dimensions.width - legendWidth);
+        const cx = legendX / 2;
         const cy = layout.dimensions.height / 2 + (hasTitle ? 22 : 0);
-        const legendX = layout.dimensions.width - 180;
+        const radius = Math.min(legendX, layout.dimensions.height) * .34;
+        const palette = ['#8b5cf6', '#38bdf8', '#f472b6', '#fbbf24', '#34d399', '#fb7185'];
         if (layout.pie_show_data) {
-            const palette = ['#8b5cf6', '#38bdf8', '#f472b6', '#fbbf24', '#34d399', '#fb7185'];
-            layout.pie_slices?.slice(0, 12).forEach((slice, index) => {
-                const y = 80 + index * 20;
-                const swatch = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+            let top = hasTitle ? 58 : 28;
+            slices.forEach((slice, index) => {
+                const rows = caption(slice).split('\n').length;
+                const step = Math.max(22, (this.theme.fontSize - 1) * 1.2 * rows + 8);
+                const y = top + step / 2;
+                top += step;
+                const swatch = document.createElementNS(SVG_NS, 'rect');
                 swatch.setAttribute('x', String(legendX));
-                swatch.setAttribute('y', String(y - 9));
+                swatch.setAttribute('y', String(y - 6));
                 swatch.setAttribute('width', '12');
                 swatch.setAttribute('height', '12');
                 swatch.setAttribute('fill', palette[index % palette.length]);
                 svg.appendChild(swatch);
-                const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+                const label = document.createElementNS(SVG_NS, 'text');
                 label.setAttribute('fill', this.theme.colors.nodeText);
                 label.setAttribute('font-family', this.theme.fontFamily);
-                this.paintLabelLines(label, `${slice.label}: ${slice.value}`, { x: legendX + 20, y: y + 1 }, this.theme.fontSize - 1);
+                this.paintLabelLines(label, caption(slice), { x: legendX + 20, y }, this.theme.fontSize - 1, 'center');
                 svg.appendChild(label);
             });
+            const height = Math.max(top + 12, layout.dimensions.height);
+            const width = legendX + legendWidth;
+            svg.setAttribute('height', String(height));
+            svg.setAttribute('width', String(width));
+            svg.setAttribute('viewBox', [0, 0, width, height].join(' '));
         }
-        const radius = Math.min(layout.dimensions.width, layout.dimensions.height) * .34;
-        const palette = ['#8b5cf6', '#38bdf8', '#f472b6', '#fbbf24', '#34d399', '#fb7185'];
         layout.pie_slices?.forEach((slice, index) => {
             const start = { x: cx + radius * Math.cos(slice.start_angle), y: cy + radius * Math.sin(slice.start_angle) };
             const end = { x: cx + radius * Math.cos(slice.end_angle), y: cy + radius * Math.sin(slice.end_angle) };
@@ -4446,6 +4915,11 @@ class SVGRenderer {
             path.setAttribute('stroke', this.theme.colors.background);
             path.setAttribute('stroke-width', '2');
             svg.appendChild(path);
+            const title = document.createElementNS(SVG_NS, 'title');
+            title.textContent = caption(slice);
+            path.appendChild(title);
+            if (layout.pie_show_data)
+                return;
             const mid = (slice.start_angle + slice.end_angle) / 2;
             const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
             const textX = cx + (radius + 28) * Math.cos(mid);
@@ -4505,7 +4979,7 @@ class SVGRenderer {
                 addText(raw, chart.plot.x + chart.plot.width * ratio, plotBottom + 22, 'middle');
             });
             if (chart.x_title)
-                addText(chart.x_title, chart.plot.x - 10, chart.plot.y - 6, 'end');
+                addText(chart.x_title, chart.plot.x - 10, chart.plot.y - 15, 'end');
             if (chart.y_title)
                 addText(chart.y_title, plotRight, plotBottom + 40, 'end');
         }
@@ -4519,7 +4993,7 @@ class SVGRenderer {
             if (chart.x_title)
                 addText(chart.x_title, chart.plot.x, plotBottom + 40, 'start');
             if (chart.y_title)
-                addText(chart.y_title, chart.plot.x - 10, chart.plot.y - 6, 'end');
+                addText(chart.y_title, chart.plot.x - 10, chart.plot.y - 15, 'end');
         }
         chart.series.forEach(series => {
             if (series.kind === 'bar') {
@@ -4698,7 +5172,10 @@ class SVGRenderer {
             description.textContent = point.label;
             circle.appendChild(description);
             group.appendChild(circle);
-            this.appendQuadrantText(group, point.label, point.center.x + 8, point.center.y - 8, 'start', this.theme.colors.nodeText, Math.max(10, this.theme.fontSize - 2), 'quadrant-point-label');
+            const overlapsHeader = cells.some(cell => cell.label && point.center.y - 8 >= cell.y + 8
+                && point.center.y - 8 <= cell.y + 36 && point.center.x >= cell.x
+                && point.center.x <= cell.x + this.measureText(cell.label, this.theme.fontSize) + 16);
+            this.appendQuadrantText(group, point.label, point.center.x + 8, point.center.y + (overlapsHeader ? 18 : -8), 'start', this.theme.colors.nodeText, Math.max(10, this.theme.fontSize - 2), 'quadrant-point-label');
         }
         svg.appendChild(group);
     }
@@ -4722,7 +5199,11 @@ class SVGRenderer {
         // Every cell — leaf or composite — resolves edges by its own frame; nested
         // cells are looked up by id because a relationship may cross nesting levels.
         const nodeMap = new Map();
+        const containers = new Set();
         const collectNodes = (blocks) => {
+            for (const block of blocks)
+                if (block.children?.length && block.id)
+                    containers.add(block.id);
             for (const block of blocks) {
                 if (block.id) {
                     nodeMap.set(block.id, {
@@ -4731,7 +5212,7 @@ class SVGRenderer {
                         label_lines: block.label.split('\n'),
                         center: { x: block.bounds.x + block.bounds.width / 2, y: block.bounds.y + block.bounds.height / 2 },
                         bounds: block.bounds,
-                        shape: 'RoundedRect',
+                        shape: block.shape ?? 'RoundedRect',
                     });
                 }
                 if (block.children?.length)
@@ -4750,11 +5231,17 @@ class SVGRenderer {
             }
         };
         drawContainers(diagram.blocks);
-        for (const edge of layout.edges) {
-            const rendered = this.renderEdge(edge, nodeMap);
+        const leaves = new Map([...nodeMap].filter(([id]) => !containers.has(id)));
+        const lanes = new EdgeLanes(leaves, this.theme, [], layout.edges.length);
+        const shortPaths = shortBlockPaths(diagram.blocks, layout.edges, nodeMap, this.theme);
+        for (const [index, path] of shortPaths)
+            lanes.reserve(layout.edges[index], path);
+        for (const [index, edge] of layout.edges.entries()) {
+            const rendered = this.renderEdge(edge, nodeMap, lanes, shortPaths.get(index));
             rendered.classList.add('block-relationship');
             group.appendChild(rendered);
         }
+        lanes.fit(svg);
         const drawLeaves = (blocks) => {
             for (const block of blocks) {
                 if (block.children?.length) {
@@ -4765,6 +5252,10 @@ class SVGRenderer {
                 if (!node)
                     continue;
                 const rendered = this.renderNode(node);
+                if (block.shape === 'DoubleCircle') {
+                    // A fixed 6px ring gap leaves room for the centered label.
+                    rendered.querySelectorAll('circle')[1]?.setAttribute('r', String(block.bounds.width / 2 - 6));
+                }
                 rendered.classList.add('block-node');
                 group.appendChild(rendered);
             }
@@ -5004,7 +5495,7 @@ class SVGRenderer {
             title.setAttribute('fill', this.theme.colors.nodeText);
             title.setAttribute('font-family', this.theme.fontFamily);
             title.setAttribute('font-weight', '700');
-            this.paintLabelLines(title, chart.title, { x: chart.center.x, y: Math.max(28, chart.center.y - chart.radius - 48) }, this.theme.fontSize + 3);
+            this.paintLabelLines(title, chart.title, { x: chart.center.x, y: Math.max(28, chart.center.y - chart.radius - 68) }, this.theme.fontSize + 3);
             group.appendChild(title);
         }
         svg.appendChild(group);
@@ -5092,7 +5583,25 @@ class SVGRenderer {
             setGroup.appendChild(label);
             group.appendChild(setGroup);
         });
-        chart.unions.forEach(union => { const label = document.createElementNS('http://www.w3.org/2000/svg', 'text'); label.classList.add('venn-union-label'); label.setAttribute('text-anchor', 'middle'); label.setAttribute('dominant-baseline', 'middle'); label.setAttribute('fill', this.theme.colors.nodeText); label.setAttribute('font-family', this.theme.fontFamily); label.setAttribute('font-weight', '700'); this.paintLabelLines(label, union.label, { x: union.position.x, y: union.position.y }, this.theme.fontSize + 1); group.appendChild(label); });
+        const occupied = [];
+        for (const union of chart.unions) {
+            const label = document.createElementNS(SVG_NS, 'text');
+            label.classList.add('venn-union-label');
+            label.setAttribute('text-anchor', 'middle');
+            label.setAttribute('dominant-baseline', 'middle');
+            label.setAttribute('fill', this.theme.colors.nodeText);
+            label.setAttribute('font-family', this.theme.fontFamily);
+            label.setAttribute('font-weight', '700');
+            const size = this.theme.fontSize + 1;
+            const width = this.measureText(union.label, size) * 1.16;
+            const step = size + 8;
+            const x = union.position.x;
+            const free = (y) => !occupied.some(b => Math.abs(b.x - x) < (b.width + width) / 2 + 5 && Math.abs(b.y - y) < step);
+            const y = [0, -1, 1, -2, 2].map(n => union.position.y + n * step).find(free) ?? union.position.y;
+            occupied.push({ x, y, width, height: step });
+            this.paintLabelLines(label, union.label, { x, y }, size);
+            group.appendChild(label);
+        }
         if (chart.title) {
             const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
             text.classList.add('venn-title');
@@ -5179,8 +5688,12 @@ class SVGRenderer {
             line.setAttribute('stroke-width', '1.5');
             line.setAttribute('marker-end', 'url(#cynefin-arrow)');
             group.appendChild(line);
-            if (transition.label)
-                text(transition.label, (start.x + end.x) / 2, (start.y + end.y) / 2 - 6, 'cynefin-transition-label', Math.max(10, this.theme.fontSize - 3));
+            if (transition.label) {
+                // Both diagonals pass through the central domain: keep their labels
+                // on the source-side third, not on the central node.
+                const fraction = start.x !== end.x && start.y !== end.y ? .26 : .5;
+                text(transition.label, start.x + (end.x - start.x) * fraction, start.y + (end.y - start.y) * fraction - 6, 'cynefin-transition-label', Math.max(10, this.theme.fontSize - 3));
+            }
         }
         for (const domain of chart.domains) {
             // Items stack from a fixed top anchor and advance by each item's real
@@ -5188,7 +5701,7 @@ class SVGRenderer {
             // pitch, multi-line items grow the pitch instead of overlapping the
             // next item (the confusion domain's old 24px pitch overlapped even
             // single-line items by 2px).
-            let itemCursorY = domain.bounds.y + (domain.id === 'confusion' ? 18 : 49);
+            let itemCursorY = domain.bounds.y + (domain.id === 'confusion' ? 40 : 49);
             for (const item of domain.items) {
                 const itemGroup = document.createElementNS('http://www.w3.org/2000/svg', 'g');
                 itemGroup.classList.add('cynefin-item');
@@ -5635,7 +6148,11 @@ class SVGRenderer {
             this.appendSequenceLines(noteGroup, note.lines?.length ? note.lines : [note.text], note.bounds.x + note.bounds.width / 2, note.bounds.y + 15, 'sequence-note-label', Math.max(10, this.theme.fontSize - 3));
             group.appendChild(noteGroup);
         }
+        let extraWidth = 0;
         for (const participant of sequence.participants) {
+            const headerEnd = participant.header.x + participant.header.width / 2
+                + this.measureText(participant.label, this.theme.fontSize) / 2 + 4;
+            extraWidth = Math.max(extraWidth, Math.ceil(headerEnd - layout.dimensions.width));
             const participantGroup = document.createElementNS('http://www.w3.org/2000/svg', 'g');
             participantGroup.classList.add('sequence-participant');
             const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
@@ -5651,6 +6168,11 @@ class SVGRenderer {
             participantGroup.appendChild(rect);
             this.appendSequenceText(participantGroup, participant.label, participant.header.x + participant.header.width / 2, participant.header.y + participant.header.height / 2 + 5, 'middle', 'sequence-participant-label', this.theme.fontSize);
             group.appendChild(participantGroup);
+        }
+        if (extraWidth) {
+            const width = layout.dimensions.width + extraWidth;
+            svg.setAttribute('width', String(width));
+            svg.setAttribute('viewBox', [0, 0, width, layout.dimensions.height].join(' '));
         }
         svg.appendChild(group);
     }
@@ -5693,7 +6215,7 @@ class SVGRenderer {
         this.paintLabelLines(text, value, { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }, size, 'center');
         group.appendChild(text);
     }
-    renderNode(node) {
+    renderNode(node, milestone = false) {
         const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
         g.classList.add('node');
         g.setAttribute('id', `node-${node.id}`);
@@ -5703,11 +6225,9 @@ class SVGRenderer {
         const shape = this.createNodeShape(node);
         shape.setAttribute('fill', isSafeColorValue(node.style?.fill) ? node.style.fill : this.theme.colors.nodeFill);
         shape.setAttribute('stroke', isSafeColorValue(node.style?.stroke) ? node.style.stroke : this.theme.colors.nodeStroke);
-        if (node.style?.stroke_width)
-            shape.setAttribute('stroke-width', node.style.stroke_width);
+        shape.setAttribute('stroke-width', node.style?.stroke_width ?? '1.5');
         if (node.style?.stroke_dasharray)
             shape.setAttribute('stroke-dasharray', node.style.stroke_dasharray);
-        shape.setAttribute('stroke-width', '1.5');
         g.appendChild(shape);
         const labelLines = node.label_lines?.length ? node.label_lines : [node.label];
         const fill = isSafeColorValue(node.style?.color) ? node.style.color : this.theme.colors.nodeText;
@@ -5728,7 +6248,9 @@ class SVGRenderer {
             text.setAttribute('font-family', this.theme.fontFamily);
             // A layout icon sits above the caption, which is centered in the room
             // between the tile and the node edge.
-            const captionCenter = node.icon
+            if (milestone)
+                text.setAttribute('text-anchor', 'start');
+            const captionCenter = milestone ? { x: node.bounds.x + node.bounds.width + 10, y: node.center.y } : node.icon
                 ? {
                     x: node.center.x,
                     y: (node.icon.bounds.y + node.icon.bounds.height + node.bounds.y + node.bounds.height) / 2,
@@ -6006,7 +6528,7 @@ class SVGRenderer {
             }
         }
     }
-    renderEdge(edge, nodeMap) {
+    renderEdge(edge, nodeMap, lanes, pathOverride) {
         const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
         g.classList.add('edge');
         const sourceNode = nodeMap.get(edge.from);
@@ -6014,35 +6536,30 @@ class SVGRenderer {
         if (!sourceNode || !targetNode)
             return g;
         const endMarkerStyle = edge.end_marker ? markerToArrowStyle(edge.end_marker) : null;
-        const edgeResult = this.resolveEdgePath(edge, sourceNode, targetNode, endMarkerStyle);
+        const fontSize = this.theme.fontSize - 2;
+        const labelLines = edge.label_lines?.length ? edge.label_lines : [edge.label ?? ''];
+        const labelSize = edge.label ? {
+            width: Math.max(...labelLines.map(line => this.measureText(line, fontSize))) + 8,
+            height: fontSize + (labelLines.length - 1) * fontSize * 1.2 + 6,
+        } : undefined;
+        const { path: edgeResult, label } = pathOverride ? { path: pathOverride, label: undefined }
+            : lanes.route(edge, this.resolveEdgePath(edge, sourceNode, targetNode, endMarkerStyle), labelSize);
+        g.setAttribute('data-from', edge.from);
+        g.setAttribute('data-to', edge.to);
         // Draw the edge path (ends at arrow base, not arrow tip)
         const edgeColor = isSafeColorValue(edge.stroke_color) ? edge.stroke_color : this.theme.colors.edgeStroke;
         const pathEl = document.createElementNS('http://www.w3.org/2000/svg', 'path');
         pathEl.setAttribute('d', edgeResult.path);
         pathEl.setAttribute('fill', 'none');
         pathEl.setAttribute('stroke', edgeColor);
-        if (edge.stroke_width)
-            pathEl.setAttribute('stroke-width', edge.stroke_width);
+        pathEl.setAttribute('stroke-width', edge.stroke_width || String(strokeWidth(edge)));
+        pathEl.setAttribute('stroke-linejoin', 'round');
         if (edge.stroke_dasharray)
             pathEl.setAttribute('stroke-dasharray', edge.stroke_dasharray);
-        // Apply edge style (linkStyle overrides take precedence)
-        switch (edge.style) {
-            case 'dotted':
-                if (!edge.stroke_dasharray)
-                    pathEl.setAttribute('stroke-dasharray', '5,5');
-                if (!edge.stroke_width)
-                    pathEl.setAttribute('stroke-width', '1.5');
-                break;
-            case 'thick':
-                if (!edge.stroke_width)
-                    pathEl.setAttribute('stroke-width', '3');
-                break;
-            case 'invisible':
-                pathEl.setAttribute('stroke', 'none');
-                break;
-            default:
-                pathEl.setAttribute('stroke-width', '1.5');
-        }
+        if (edge.style === 'dotted' && !edge.stroke_dasharray)
+            pathEl.setAttribute('stroke-dasharray', '5,5');
+        if (edge.style === 'invisible')
+            pathEl.setAttribute('stroke', 'none');
         g.appendChild(pathEl);
         // Draw the endpoint decorations. An explicit end marker replaces the
         // default arrowhead; a plain 'arrow' edge keeps the theme arrowhead.
@@ -6061,25 +6578,24 @@ class SVGRenderer {
                 g.appendChild(el);
             }
         }
-        // Draw edge label if present
-        if (edge.label) {
-            const labelPos = edge.label_anchor ?? edge.label_position ?? this.computeLabelPosition(edgeResult);
-            const fontSize = this.theme.fontSize - 2;
-            const labelLines = edge.label_lines?.length ? edge.label_lines : [edge.label];
+        if (edge.stroke_color && isSafeColorValue(edge.stroke_color)) {
+            for (const marker of Array.from(g.children).slice(1)) {
+                marker.setAttribute('stroke', edgeColor);
+                if (marker.getAttribute('fill') === this.theme.colors.arrowFill)
+                    marker.setAttribute('fill', edgeColor);
+            }
+        }
+        if (edge.label && labelSize) {
+            const labelPos = label ?? edge.label_anchor ?? edge.label_position ?? this.computeLabelPosition(edgeResult);
             const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
             text.setAttribute('text-anchor', 'middle');
             text.setAttribute('fill', this.theme.colors.edgeLabel);
             text.setAttribute('font-family', this.theme.fontFamily);
-            // Background for readability — measure actual text width
-            const textWidth = Math.max(...labelLines.map(line => this.measureText(line, fontSize)));
-            const textHeight = fontSize + (labelLines.length - 1) * fontSize * 1.2;
-            const padX = 4;
-            const padY = 3;
-            const bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-            bg.setAttribute('x', String(labelPos.x - textWidth / 2 - padX));
-            bg.setAttribute('y', String(labelPos.y - textHeight / 2 - padY));
-            bg.setAttribute('width', String(textWidth + padX * 2));
-            bg.setAttribute('height', String(textHeight + padY * 2));
+            const bg = document.createElementNS(SVG_NS, 'rect');
+            bg.setAttribute('x', String(labelPos.x - labelSize.width / 2));
+            bg.setAttribute('y', String(labelPos.y - labelSize.height / 2));
+            bg.setAttribute('width', String(labelSize.width));
+            bg.setAttribute('height', String(labelSize.height));
             bg.setAttribute('fill', this.theme.colors.background);
             bg.setAttribute('rx', '2');
             g.appendChild(bg);
@@ -6096,7 +6612,7 @@ class SVGRenderer {
         if (explicit)
             return explicit;
         const arrowStyle = markerStyle ?? (this.edgeHasArrow(edge) ? this.theme.arrowStyle : null);
-        return computeEdgePath(edge.waypoints, sourceNode.bounds, targetNode.bounds, this.theme.curveStyle, this.theme.edgeGap, this.theme.arrowSize, sourceNode.shape, targetNode.shape, arrowStyle, this.edgeStrokeWidth(edge));
+        return computeEdgePath(edge.waypoints, sourceNode.bounds, targetNode.bounds, this.theme.curveStyle, this.theme.edgeGap, this.theme.arrowSize, sourceNode.shape, targetNode.shape, arrowStyle, strokeWidth(edge));
     }
     computeExplicitEdgePath(edge, sourceNode, targetNode) {
         if ((edge.geometry_version !== 1 && edge.geometry_version !== 2) ||
@@ -6107,15 +6623,15 @@ class SVGRenderer {
             !Number.isFinite(edge.final_tangent_angle)) {
             return undefined;
         }
-        const directFlowEdge = edge.geometry_version === 2 && edge.waypoints.length === 2;
+        const directFlowEdge = edge.geometry_version === 2 && edge.waypoints.length === 2 && this.theme.curveStyle !== 'straight';
         const arrowAngle = directFlowEdge || this.theme.curveStyle === 'step'
             ? terminalAngleAtTargetBoundary(edge.target_boundary, targetNode.bounds, edge.final_tangent_angle)
             : edge.final_tangent_angle;
         let sourceBoundary = directFlowEdge
-            ? flowAxisBoundary(sourceNode.bounds, arrowAngle, 'source')
+            ? flowAxisBoundary(paintedBounds(sourceNode), arrowAngle, 'source')
             : edge.source_boundary;
         let targetBoundary = directFlowEdge
-            ? flowAxisBoundary(targetNode.bounds, arrowAngle, 'target')
+            ? flowAxisBoundary(paintedBounds(targetNode), arrowAngle, 'target')
             : edge.target_boundary;
         // A direct edge leaves its source along the arrow's axis; any other
         // leaves towards the next waypoint. A start marker is oriented by it.
@@ -6127,30 +6643,10 @@ class SVGRenderer {
             sourceBoundary = groupBorderExit(sourceNode, sourceBoundary);
         if (edge.target_group)
             targetBoundary = groupBorderExit(targetNode, targetBoundary);
-        // A start marker touches its node with its tip and the line begins at
-        // its base, the way the arrowhead does at the other end. A crow's foot
-        // has no tip: it is anchored on the node itself.
-        const pointing = edge.start_marker !== undefined && !edge.start_marker.startsWith('crow_');
-        const half = this.theme.arrowSize / 2;
-        const startAnchor = pointing ? moveAlong(sourceBoundary, startAngle, this.theme.edgeGap + half) : sourceBoundary;
-        const pathSource = pointing
-            ? moveAlong(startAnchor, startAngle, Math.max(0, half * Math.cos(Math.PI / 6) - this.edgeStrokeWidth(edge) / 2))
-            : sourceBoundary;
-        const placement = this.edgeHasArrow(edge)
-            ? computeArrowPlacement(targetBoundary, arrowAngle, this.theme.arrowSize, this.theme.edgeGap, this.theme.arrowStyle, this.edgeStrokeWidth(edge))
-            : {
-                arrowTip: targetBoundary,
-                arrowAnchor: targetBoundary,
-                pathEnd: targetBoundary,
-            };
+        const ends = endpoints(edge, this.theme, sourceBoundary, targetBoundary, startAngle, arrowAngle);
         return {
-            path: this.buildExplicitPath(edge, pathSource, placement.pathEnd, arrowAngle, directFlowEdge),
-            arrowTip: placement.arrowTip,
-            arrowAnchor: placement.arrowAnchor,
-            arrowAngle,
-            pathEnd: placement.pathEnd,
-            pathStart: startAnchor,
-            startAngle,
+            ...ends,
+            path: this.buildExplicitPath(edge, ends.shaftStart, ends.pathEnd, arrowAngle, directFlowEdge),
         };
     }
     buildExplicitPath(edge, sourceBoundary, pathEnd, arrowAngle, directFlowEdge) {
@@ -6348,9 +6844,6 @@ class SVGRenderer {
     edgeHasArrow(edge) {
         return edge.style === 'arrow';
     }
-    edgeStrokeWidth(edge) {
-        return edge.style === 'thick' ? 3 : 1.5;
-    }
     /**
      * Draw an edge endpoint decoration: filled/hollow arrowheads, circles,
      * crosses, and diamonds, at either end of the path.
@@ -6502,9 +6995,9 @@ class SVGRenderer {
         text.setAttribute('y', String(anchor.y));
         text.setAttribute('font-size', String(fontSize));
         const lines = label.split('\n');
+        if (vertical === 'center')
+            text.setAttribute('dominant-baseline', 'central');
         if (lines.length <= 1) {
-            if (vertical === 'center')
-                text.setAttribute('dominant-baseline', 'central');
             text.textContent = lines[0] ?? '';
             return;
         }
@@ -6682,7 +7175,7 @@ const HTML_LABEL_LINE_BREAKS = {
     status: 'supported',
 };
 const SUPPORT_MATRIX = {
-    version: "0.4.3",
+    version: "1.0.0",
     mermaidVersion: MERMAID_COMPATIBILITY_VERSION,
     entries: [
         {
@@ -7661,6 +8154,15 @@ function splitKeyword(statement) {
 const BLOCK_ID = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** A grid cell: `id`, `id["Label"]`, `space`, each with an optional `:span`. */
 const BLOCK_CELL = /^(?:(?:space|[A-Za-z_][A-Za-z0-9_]*(?:\["[^"\r\n]+"\])?)(?::[1-9]\d*)?)$/;
+/** Canonical quoted leaf shapes. Match pairs explicitly: a mixed closer is not a label. */
+const BLOCK_SHAPES = new Map([
+    ['(', ')'], ['([', '])'], ['[[', ']]'], ['[(', ')]'],
+    ['((', '))'], ['(((', ')))'], ['{', '}'], ['{{', '}}'],
+]);
+function isBlockShape(word) {
+    const m = /^[A-Za-z_][A-Za-z0-9_]*([(\[{]{1,3})"[^"\r\n]+"([)\]}]{1,3})(?::[1-9]\d*)?$/.exec(word);
+    return !!m && BLOCK_SHAPES.get(m[1]) === m[2];
+}
 /** A relationship written as one word, `a-->b` or `a--b`. */
 const BLOCK_RELATIONSHIP = /^[A-Za-z_][A-Za-z0-9_]*(?:--|-->)[A-Za-z_][A-Za-z0-9_]*$/;
 /** A composite opener: the anonymous `block`, or `block:id["Label"][:span]`. */
@@ -7675,7 +8177,7 @@ function splitBlockWords(line) {
     let depth = 0;
     let quoted = false;
     for (const character of line) {
-        if (character === '"' && depth > 0) {
+        if (character === '"') {
             quoted = !quoted;
             word += character;
         }
@@ -7706,17 +8208,25 @@ function splitBlockWords(line) {
 }
 function detectUnsupportedBlockFeatures(source) {
     const features = [];
-    const unsupported = (line) => features.push(unsupportedSyntax('block.advanced', line, 'Block statements must be columns, block cells (id["Label"][:span] or space[:span]), composite blocks (block:id["Label"][:span] ... end), or id -- id relationships between declared blocks; arrows beyond -- and -->, shapes, classes, styles, and edge labels are not supported yet.', 'error'));
+    const unsupported = (line) => features.push(unsupportedSyntax('block.advanced', line, 'Block statements must be columns, block cells (id["Label"][:span] or space[:span]), composite blocks (block:id["Label"][:span] ... end), or id -- id relationships between declared blocks; arrows beyond -- and -->, advanced shapes, classes, styles, and edge labels are not supported yet.', 'error'));
     // One entry per open grid, the document's own first: whether it has
     // placed a block yet, which is where its width may no longer be declared.
     // A stray `end` is reported on its own line and a composite left open on
     // the last statement of the diagram.
     const grids = [false];
+    let canonical = false;
     let last = null;
     for (const line of linesWithRanges$1(source)) {
         const trimmed = line.text.trim();
-        if (!trimmed || trimmed.startsWith('%%') || trimmed === 'block-beta')
+        if (!trimmed || trimmed.startsWith('%%'))
             continue;
+        // Only the first statement is the diagram header. A later bare 'block'
+        // opens an anonymous grid, even when the document uses the same word.
+        if (!last && (trimmed === 'block' || trimmed === 'block-beta')) {
+            canonical = trimmed === 'block';
+            last = line;
+            continue;
+        }
         last = line;
         // A line may hold several statements, as in Mermaid: `A block:g B end C`.
         const words = splitBlockWords(trimmed);
@@ -7752,7 +8262,7 @@ function detectUnsupportedBlockFeatures(source) {
                 index += 3;
             }
             else {
-                valid = BLOCK_CELL.test(word) || BLOCK_RELATIONSHIP.test(word);
+                valid = BLOCK_CELL.test(word) || (canonical && isBlockShape(word)) || BLOCK_RELATIONSHIP.test(word);
                 if (valid)
                     grids[grids.length - 1] = true;
                 index += 1;
@@ -8003,7 +8513,7 @@ function partialSankey() { return { diagramType: 'sankey', status: 'partial', su
 function partialQuadrant() { return { diagramType: 'quadrant', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'quadrant.axes', label: 'title, axis labels, and quadrant captions', status: 'supported' }, { id: 'quadrant.points', label: 'normalized [0, 1] coordinate points', status: 'supported' }, { id: 'quadrant.point-styling', label: 'direct radius, color, stroke-color, and stroke-width point styles', status: 'supported' }, { id: 'quadrant.point-links', label: 'point-to-point connectors (A --> B) accepted; endpoints render, connector line not drawn', status: 'supported' }, { id: 'quadrant.classes', label: 'classDef definitions (color or fill) and leading or trailing :::class point references', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'quadrant.advanced', label: 'front-matter configuration and theme variables', status: 'unsupported' }] }; }
 function partialXyChart() { return { diagramType: 'xychart', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'xychart.categorical-axis', label: 'categorical x-axis labels (with optional titles) and numeric y-axis ranges', status: 'supported' }, { id: 'xychart.numeric-axis', label: 'numeric x-axis ranges and auto y-axis ranges from data', status: 'supported' }, { id: 'xychart.horizontal', label: 'horizontal XY chart orientation', status: 'supported' }, { id: 'xychart.axis-titles', label: 'quoted or unquoted x/y-axis titles', status: 'supported' }, { id: 'xychart.bar-line-series', label: 'ordered bar and line series', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'xychart.advanced', label: 'front-matter configuration, data labels, named series legends, and theme variables', status: 'unsupported' }] }; }
 function partialArchitecture() { return { diagramType: 'architecture', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'architecture.service', label: 'services with an optional icon (`cloud`, `database`, `disk`, `internet`, `server` glyphs; other names show `?`), optional icon text, optional title, and `in <group>` membership', status: 'supported' }, { id: 'architecture.relationship', label: 'relationships between services and groups: `--`, `-->`, `<--`, `<-->`, an optional `-[title]` label, and `{group}` ends that attach to the enclosing group border', status: 'supported' }, { id: 'architecture.groups', label: 'group containers rendered as labeled boxes with an optional title icon, nested through `in <parent>`; an empty group is a dashed box', status: 'supported' }, { id: 'architecture.junctions', label: 'junction nodes, including `in <group>` membership', status: 'supported' }, { id: 'architecture.align', label: 'align row/column hints parsed and recorded; the delegated layout does not enforce them (non-blocking warning)', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description; the `title` directive is kept as metadata and not drawn', status: 'supported' }], unsupportedSyntax: [{ id: 'architecture.advanced', label: 'configuration, icon packs beyond the five built-in glyphs, and enforced port sides (lines attach where the layout routes them)', status: 'unsupported' }] }; }
-function partialBlock() { return { diagramType: 'block', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'block.grid', label: 'one source line is one grid row of cells with an optional span and `space`; `columns N` or `columns auto` names the width (the widest row otherwise)', status: 'supported' }, { id: 'block.nested', label: 'named and anonymous composite blocks (`block:id["Label"][:span] ... end`), written across lines or inline on one (`block:g A B end`), that own their nested columns, rows, and spans', status: 'supported' }, { id: 'block.relationship', label: 'direct -- and --> relationships between declared blocks at any nesting depth, on their own line or after the cells they name', status: 'supported' }], unsupportedSyntax: [{ id: 'block.advanced', label: 'Mermaid\'s newline-free row flow (its rows wrap only at `columns`), other arrows, edge labels, shapes, classes, styles, and configuration', status: 'unsupported' }] }; }
+function partialBlock() { return { diagramType: 'block', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'block.grid', label: '`block` flows cells and spaces across lines and wraps at `columns N`; `block-beta` keeps one row per source line', status: 'supported' }, { id: 'block.leafShape', label: 'quoted rounded, stadium, subroutine, cylinder, circle, double circle, diamond and hexagon cells in canonical block grids', status: 'supported' }, { id: 'block.nested', label: 'named and anonymous composite blocks (`block:id["Label"][:span] ... end`), written across lines or inline on one (`block:g A B end`), that own their nested columns, rows, and spans', status: 'supported' }, { id: 'block.relationship', label: 'direct -- and --> relationships between declared blocks at any nesting depth, on their own line or after the cells they name', status: 'supported' }], unsupportedSyntax: [{ id: 'block.advanced', label: 'other arrows, edge labels, other shapes, classes, styles, and configuration', status: 'unsupported' }] }; }
 function partialKanban() { return { diagramType: 'kanban', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'kanban.columns', label: 'ordered columns with bracketed or bare labels (ASCII or non-ASCII identifiers)', status: 'supported' }, { id: 'kanban.tasks', label: 'space-indented tasks within columns', status: 'supported' }, { id: 'kanban.metadata', label: 'task `@{ }` metadata: ticket on the card label, assigned/priority as a subtitle line (unknown keys ignored with a warning)', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'kanban.advanced', label: 'YAML configuration, ticketBaseUrl, custom styles, and metadata keys beyond `ticket`', status: 'unsupported' }] }; }
 function partialTreemap() { return { diagramType: 'treemap', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'treemap.hierarchy', label: 'quoted category hierarchy indented by a consistent space step (depth is relative)', status: 'supported' }, { id: 'treemap.leaf-value', label: 'positive numeric leaf values', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'treemap.advanced', label: 'YAML configuration, classes, and styles', status: 'unsupported' }] }; }
 function partialRadar() { return { diagramType: 'radar', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'radar.axes', label: 'three or more named axes', status: 'supported' }, { id: 'radar.curves', label: 'finite numeric curves with matching axis values', status: 'supported' }, { id: 'radar.range', label: 'title and min/max numeric range', status: 'supported' }, { id: 'radar.graticule', label: 'graticule circle or polygon ring shape with ticks count', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'radar.advanced', label: 'YAML configuration, classes, styles, and showLegend legends', status: 'unsupported' }] }; }
@@ -8500,14 +9010,15 @@ class XMermaid {
         // matching Mermaid's directive-over-config precedence.
         const themeOverride = resolveSourceTheme(source) ?? options.theme;
         const renderer = themeOverride ? new SVGRenderer(themeOverride) : this.renderer;
-        const svg = renderer.render(layout);
+        const svg = renderer.render(layout, support.diagramType);
         if (securityPolicy.sanitizeSvg) {
             sanitizeSvgElement(svg);
         }
         return {
             diagramType: support.diagramType,
             diagnostics,
-            dimensions: layout.dimensions,
+            // The rendered viewBox can grow for a loop or an outside label.
+            dimensions: { width: Number(svg.getAttribute('width')), height: Number(svg.getAttribute('height')) },
             svg,
         };
     }
