@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://evangwt.github.io/QuickLook.Plugin.Markdown/sitemap.xml
+Sitemap: https://evangwt.github.io/QuickLook.Plugin.MarkdownViewerPlus/sitemap.xml

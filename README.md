@@ -2,7 +2,7 @@
 
 **Windows QuickLook 的离线 Markdown 预览插件** — 选中文件按空格，即可在同一页查看目录、Mermaid 图表、MathJax 公式、表格、代码高亮和本地图片。
 
-[在线文档（GitHub Pages）](https://evangwt.github.io/QuickLook.Plugin.Markdown/) · [GitHub 仓库](https://github.com/evangwt/QuickLook.Plugin.Markdown) · [安装](#安装) · [使用](#使用) · [常见问题](#常见问题faq)
+[在线文档（GitHub Pages）](https://evangwt.github.io/QuickLook.Plugin.MarkdownViewerPlus/) · [GitHub 仓库](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus) · [安装](#安装) · [使用](#使用) · [常见问题](#常见问题faq)
 
 ![平台：Windows 10/11](docs/images/badges/platform.svg) ![QuickLook 4.6](docs/images/badges/quicklook.svg) ![.NET Framework 4.6.2](docs/images/badges/dotnet.svg) ![隐私：100% 离线](docs/images/badges/offline.svg) ![版本 1.3.0](docs/images/badges/version.svg)
 
@@ -282,14 +282,14 @@ QuickLook.Plugin.MarkdownViewerPlus/
 
 ## GitHub Pages 在线文档
 
-项目的 GitHub Pages 站点由 `docs/` 目录提供，默认地址为 <https://evangwt.github.io/QuickLook.Plugin.Markdown/>。页面为纯静态 HTML/CSS/JS，不依赖外部 CDN，包含响应式布局、明暗主题切换、代码复制、页内目录与 SEO 元数据（canonical、Open Graph、Twitter Card、JSON-LD、`sitemap.xml`、`robots.txt`）。
+项目的 GitHub Pages 站点由 `docs/` 目录提供，默认地址为 <https://evangwt.github.io/QuickLook.Plugin.MarkdownViewerPlus/>。页面为纯静态 HTML/CSS/JS，不依赖外部 CDN，包含响应式布局、明暗主题切换、代码复制、页内目录与 SEO 元数据（canonical、Open Graph、Twitter Card、JSON-LD、`sitemap.xml`、`robots.txt`）。
 
 ### 启用方式
 
 1. 将仓库推送到 GitHub。
 2. 打开仓库 **Settings → Pages → Build and deployment**。
 3. **推荐：GitHub Actions** — 将 Source 设为 **GitHub Actions**。推送到 `main` 后，`.github/workflows/pages.yml` 会自动构建并部署 `docs/`；工作流会用实际 Pages 地址替换 canonical、Open Graph、`sitemap.xml`、`robots.txt` 和仓库链接中的默认地址，因此仓库改名后也能正确部署。
-4. **备选：分支部署** — 将 Source 设为 **Deploy from a branch**，选择 `main` 分支和 `/docs` 目录。如果仓库不是 `evangwt/QuickLook.Plugin.Markdown`，请同步修改 `docs/index.html`、`docs/sitemap.xml` 和 `docs/robots.txt` 中的默认 URL。
+4. **备选：分支部署** — 将 Source 设为 **Deploy from a branch**，选择 `main` 分支和 `/docs` 目录。如果仓库不是 `evangwt/QuickLook.Plugin.MarkdownViewerPlus`，请同步修改 `docs/index.html`、`docs/sitemap.xml` 和 `docs/robots.txt` 中的默认 URL。
 
 ### 本地预览
 
