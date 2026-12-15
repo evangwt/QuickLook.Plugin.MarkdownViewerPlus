@@ -28,6 +28,7 @@ QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows Qui
 - [构建与测试](#构建与测试)
 - [项目结构](#项目结构)
 - [GitHub Pages 在线文档](#github-pages-在线文档)
+- [更新日志](#更新日志)
 - [第三方组件](#第三方组件)
 - [常见问题（FAQ）](#常见问题faq)
 
@@ -148,7 +149,9 @@ QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows Qui
 - 如果 xmermaid 的安全检查拦截了内容，不会再把内容交给 Mermaid.js 重试。
 - 图表 SVG 以图片方式隔离样式与链接，图表可点击切换适应宽度与原始大小。
 
-示例：[综合示例](test-samples/preview.md)、[图表示例](test-samples/mermaid.md)、[独立流程图](test-samples/flow.mmd)。
+示例：[综合示例](test-samples/preview.md)、[图表示例](test-samples/mermaid.md)、[xmermaid 1.0 图表示例](test-samples/xmermaid.md)、[独立流程图](test-samples/flow.mmd)。
+
+![xmermaid 1.0 新图表示例：看板与象限图](docs/images/preview-xmermaid-wide.png)
 
 ### MathJax 公式
 
@@ -303,6 +306,19 @@ python -m http.server 8000 --directory docs
 # 或使用 Node.js
 npx --yes serve docs
 ```
+
+## 更新日志
+
+### 2026-12-16
+
+- 升级 xmermaid 到 1.0.0，对齐 Mermaid 11.16.0 图表目录，覆盖 30 类图表。
+- 新增 `quadrantChart`、`requirementDiagram`、`C4*`、`zenuml`、`sankey-beta`、`xychart-beta`、`block-beta`、`packet-beta`、`kanban`、`architecture-beta`、`radar-beta` 等代码块语言别名。
+- 新增 [xmermaid 1.0 图表示例](test-samples/xmermaid.md) 与配套截图，并补充浏览器验收测试。
+
+### 2026-12-15
+
+- 新增 [GitHub Pages 在线文档](https://evangwt.github.io/QuickLook.Plugin.MarkdownViewerPlus/)，提供响应式布局、明暗主题、页内目录与 SEO 元数据。
+- 重排 README，补充安装、使用、安全、构建与测试、常见问题等完整说明。
 
 ## 第三方组件
 
