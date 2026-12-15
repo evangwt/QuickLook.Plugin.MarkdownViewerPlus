@@ -6,7 +6,7 @@
 
 ![平台：Windows 10/11](docs/images/badges/platform.svg) ![QuickLook 4.6](docs/images/badges/quicklook.svg) ![.NET Framework 4.6.2](docs/images/badges/dotnet.svg) ![隐私：100% 离线](docs/images/badges/offline.svg) ![版本 1.3.0](docs/images/badges/version.svg)
 
-QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows QuickLook 的离线 Markdown 预览插件，适合快速查看项目 README、技术文档、API Blueprint（`.apib`）、MultiMarkdown（`.mmd`）和独立 Mermaid 图表文件。插件内置 markdown-it、DOMPurify、highlight.js、MathJax 与 xmermaid / Mermaid.js 双引擎，支持侧栏目录、代码复制、明暗主题和相对路径本地图片；所有脚本、样式与 WASM 随插件分发，预览过程不发起网络请求。
+QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows QuickLook 的离线 Markdown 预览插件，适合快速查看项目 README、技术文档、API Blueprint（`.apib`）、MultiMarkdown（`.mmd`）和独立 Mermaid 图表文件。插件内置 markdown-it、DOMPurify、highlight.js、MathJax 与 xmermaid 1.0.0 / Mermaid.js 双引擎，支持侧栏目录、代码复制、明暗主题和相对路径本地图片；所有脚本、样式与 WASM 随插件分发，预览过程不发起网络请求。
 
 | 亮色主题 | 暗色主题 |
 | --- | --- |
@@ -37,7 +37,7 @@ QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows Qui
 | --- | --- |
 | **离线渲染** | 脚本、样式与 WASM 全部随插件分发，不依赖 CDN 或网络字体；预览过程不请求网络，只有点击 HTTP/HTTPS 链接时才会交给系统浏览器打开。 |
 | **Markdown 渲染** | 支持表格、任务列表、`[TOC]`、标题锚点、自动链接、原始 HTML（经白名单清理）和相对路径本地图片。 |
-| **双引擎 Mermaid 图表** | 优先使用 xmermaid；类图、ER 图、状态图、Git 图、时间线和甘特图再尝试 Mermaid.js 以保留细节。支持独立 `.mermaid` 与 `.mmd` 文件。 |
+| **双引擎 Mermaid 图表** | 主引擎 xmermaid 1.0.0 覆盖 Mermaid 11.16 的 30 类图表；类图、ER 图、状态图、Git 图、时间线和甘特图再尝试 Mermaid.js 以获得更接近官方的布局，失败时回退 xmermaid。支持独立 `.mermaid` 与 `.mmd` 文件。 |
 | **MathJax 公式排版** | 支持 `$…$`、`$$…$$`、`\(…\)`、`\[…\]`，以 SVG 输出，不依赖在线字体。 |
 | **阅读交互** | 有标题时自动生成侧栏目录并随滚动高亮，窄窗口自动收起；代码块可一键复制，图表可切换源码与原始大小。 |
 | **明暗主题** | 跟随系统 `prefers-color-scheme` 自动切换，代码高亮、图表和目录同步适配。 |
@@ -47,7 +47,7 @@ QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows Qui
 ## 适用场景
 
 - 在资源管理器中快速预览 README、CHANGELOG、技术笔记和项目文档，无需打开编辑器或浏览器。
-- 查看包含 Mermaid 流程图、时序图、类图、ER 图、状态图、甘特图、Git 图、时间线或思维导图的技术文档。
+- 查看包含 Mermaid 流程图、时序图、类图、ER 图、状态图、甘特图、Git 图、时间线、思维导图、看板、架构图或象限图的技术文档。
 - 离线阅读包含 LaTeX / MathJax 公式的笔记、论文摘要或 API 文档。
 - 预览 `.apib`、`.mmd`、`.mermaid` 等特殊扩展名文件，以及引用本地图片的 Markdown 文档。
 
@@ -134,12 +134,14 @@ QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows Qui
 
 ### Mermaid 图表
 
-在 `mermaid` 代码块中编写图表，也可以使用 `flowchart`、`sequence`、`class`、`state`、`er`、`gitGraph`、`gantt`、`pie`、`timeline`、`mindmap`、`journey` 等语言名；当代码块缺少图表类型声明时，插件会根据语言名补全。
+在 `mermaid` 代码块中编写图表，也可以使用 `flowchart`、`sequence`、`class`、`state`、`er`、`gitGraph`、`gantt`、`pie`、`timeline`、`mindmap`、`journey`、`quadrantChart`、`requirementDiagram`、`kanban`、`architecture-beta`、`sankey-beta`、`xychart-beta`、`block-beta`、`packet-beta`、`radar-beta`、`C4Context`、`zenuml` 等语言名；当代码块缺少图表类型声明时，插件会根据语言名补全。
+
+主引擎 xmermaid 1.0.0 对齐 Mermaid 11.16.0 图表目录，覆盖 30 类图表：流程图、泳道图、时序图、类图、状态图、ER 图、用户旅程、甘特图、饼图、象限图、需求图、Git 图、C4、思维导图、时间线、ZenUML、桑基图、XY 图、块图、数据包图、看板、架构图、雷达图、事件建模、矩形树图、维恩图、石川图、Wardley 图、Cynefin 和树视图。其中流程图覆盖较深，用户旅程、甘特图和饼图完整支持，其余类型为部分支持；无法渲染的语法会给出诊断或回退到 Mermaid.js。
 
 | 图表类型 | 渲染策略 |
 | --- | --- |
-| 流程图、时序图、饼图、思维导图、旅程图等 | 由 xmermaid 主渲染 |
-| 类图、ER 图、状态图、Git 图、时间线、甘特图 | xmermaid 渲染后，再尝试 Mermaid.js 以保留类成员、关系基数、状态标记、分支和日期等细节；Mermaid.js 失败时回退到 xmermaid 结果 |
+| 流程图、时序图、饼图、思维导图、旅程图、象限图、看板、架构图等 | 由 xmermaid 1.0.0 主渲染 |
+| 类图、ER 图、状态图、Git 图、时间线、甘特图 | xmermaid 1.0.0 渲染后，再尝试 Mermaid.js 以获得更接近官方布局的细节；Mermaid.js 失败时回退到 xmermaid 结果 |
 | 独立 `.mermaid` / `.mmd` 文件 | `.mermaid` 始终作为图表源码渲染；`.mmd` 自动判断是图表还是 MultiMarkdown 文档 |
 
 - 其他图表在 xmermaid 失败时会尝试 Mermaid.js；两个引擎都无法处理时，图表位置显示错误原因（有诊断信息时包含行列位置），同时保留可切换的源码，不影响文档其余部分。
@@ -246,7 +248,7 @@ try {
 | 脚本 | 验证内容 |
 | --- | --- |
 | `tests/webview.ps1` | 在独立 WPF 窗口中按宿主 `IViewer` 契约加载插件，检查优先级与扩展名判断、Markdown/图表/公式/独立 `.mmd`、本地图片（含 URL 编码空格）、超限提示、侧栏跳转，以及加载过程中关闭面板的安全性 |
-| `tests/browser.js` | Playwright 检查按需加载、双引擎图表覆盖、公式数量、`.mmd`/`.mermaid`、重复标题锚点、侧栏与窄屏行为、错误隔离与安全拦截、源码/原始大小切换以及明暗主题 |
+| `tests/browser.js` | Playwright 检查按需加载、双引擎图表覆盖、xmermaid 1.0 新图表别名、公式数量、`.mmd`/`.mermaid`、重复标题锚点、侧栏与窄屏行为、错误隔离与安全拦截、源码/原始大小切换以及明暗主题 |
 | `tests/quicklook.ps1` | 在真实 QuickLook 进程中通过 Toggle/Switch 打开 15 种扩展名，核对 Plus 页面地址与图表数量 |
 
 ## 项目结构
@@ -310,7 +312,7 @@ npx --yes serve docs
 | DOMPurify | 3.5.1 | HTML 白名单清理 | Apache-2.0 / MPL-2.0 |
 | highlight.js | 11.9.0 | 代码高亮 | BSD-3-Clause |
 | Mermaid | 随 `Resources/js/mermaid.min.js` 分发 | 图表回退渲染 | MIT |
-| xmermaid | 0.4.3 | 主图表渲染引擎（含 WASM） | MIT |
+| xmermaid | 1.0.0 | 主图表渲染引擎（含 WASM） | MIT |
 | MathJax | 4.0.6 | TeX 公式排版（SVG 输出） | Apache-2.0 |
 | github-markdown-css | 5.8.1 | 页面基础样式 | MIT |
 | highlight.js GitHub 主题 | 随 `highlight-github.min.css` 分发 | 代码块亮色主题 | MIT |

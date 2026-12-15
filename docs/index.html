@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>QuickLook Markdown 插件 | MarkdownViewerPlus — Windows 离线预览 Mermaid 与 MathJax</title>
   <meta name="description" content="QuickLook.Plugin.MarkdownViewerPlus 是 Windows QuickLook 的离线 Markdown 预览插件，支持 Mermaid 图表、MathJax 公式、代码高亮、侧栏目录、本地图片与明暗主题，预览过程零网络请求。">
-  <meta name="keywords" content="QuickLook, QuickLook 插件, Markdown 预览, MarkdownViewerPlus, QuickLook.Plugin.MarkdownViewerPlus, Windows Markdown, Mermaid, MathJax, 离线预览, .mmd, .mermaid">
+  <meta name="keywords" content="QuickLook, QuickLook 插件, Markdown 预览, MarkdownViewerPlus, QuickLook.Plugin.MarkdownViewerPlus, Windows Markdown, Mermaid, Mermaid 11.16, MathJax, 离线预览, .mmd, .mermaid">
   <meta name="author" content="evangwt">
   <meta name="robots" content="index,follow,max-image-preview:large,max-snippet:-1,max-video-preview:-1">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
@@ -69,7 +69,7 @@
         ],
         "featureList": [
           "离线 Markdown 预览",
-          "Mermaid 双引擎图表渲染",
+          "Mermaid 双引擎图表渲染（xmermaid 1.0.0）",
           "MathJax 公式排版",
           "代码高亮与一键复制",
           "侧栏目录与滚动高亮",
@@ -289,7 +289,7 @@
             <article class="feature-card">
               <span class="tag">Mermaid</span>
               <h3>双引擎 Mermaid 图表</h3>
-              <p>优先使用 xmermaid；类图、ER 图、状态图、Git 图、时间线和甘特图再尝试 Mermaid.js 以保留细节。支持独立 <code>.mermaid</code> 与 <code>.mmd</code> 文件。</p>
+              <p>主引擎 xmermaid 1.0.0 覆盖 Mermaid 11.16 的 30 类图表；类图、ER 图、状态图、Git 图、时间线和甘特图再尝试 Mermaid.js 以获得更接近官方的布局，失败时回退 xmermaid。支持独立 <code>.mermaid</code> 与 <code>.mmd</code> 文件。</p>
             </article>
             <article class="feature-card">
               <span class="tag">MathJax</span>
@@ -431,13 +431,14 @@
         <section id="diagrams-math" aria-labelledby="diagrams-math-title">
           <h2 id="diagrams-math-title">Mermaid 图表与 MathJax 公式</h2>
           <h3 id="mermaid">Mermaid 图表</h3>
-          <p>在 <code>mermaid</code> 代码块中编写图表，也可以使用 <code>flowchart</code>、<code>sequence</code>、<code>class</code>、<code>state</code>、<code>er</code>、<code>gitGraph</code>、<code>gantt</code>、<code>pie</code>、<code>timeline</code>、<code>mindmap</code>、<code>journey</code> 等语言名；当代码块缺少图表类型声明时，插件会根据语言名补全。</p>
+          <p>在 <code>mermaid</code> 代码块中编写图表，也可以使用 <code>flowchart</code>、<code>sequence</code>、<code>class</code>、<code>state</code>、<code>er</code>、<code>gitGraph</code>、<code>gantt</code>、<code>pie</code>、<code>timeline</code>、<code>mindmap</code>、<code>journey</code>、<code>quadrantChart</code>、<code>requirementDiagram</code>、<code>kanban</code>、<code>architecture-beta</code>、<code>sankey-beta</code>、<code>xychart-beta</code>、<code>block-beta</code>、<code>packet-beta</code>、<code>radar-beta</code>、<code>C4Context</code>、<code>zenuml</code> 等语言名；当代码块缺少图表类型声明时，插件会根据语言名补全。</p>
+          <p>主引擎 xmermaid 1.0.0 对齐 Mermaid 11.16.0 图表目录，覆盖 30 类图表：流程图、泳道图、时序图、类图、状态图、ER 图、用户旅程、甘特图、饼图、象限图、需求图、Git 图、C4、思维导图、时间线、ZenUML、桑基图、XY 图、块图、数据包图、看板、架构图、雷达图、事件建模、矩形树图、维恩图、石川图、Wardley 图、Cynefin 和树视图。其中流程图覆盖较深，用户旅程、甘特图和饼图完整支持，其余类型为部分支持；无法渲染的语法会给出诊断或回退到 Mermaid.js。</p>
           <div class="table-wrap">
             <table>
               <thead><tr><th>图表类型</th><th>渲染策略</th></tr></thead>
               <tbody>
-                <tr><td>流程图、时序图、饼图、思维导图、旅程图等</td><td>由 xmermaid 主渲染</td></tr>
-                <tr><td>类图、ER 图、状态图、Git 图、时间线、甘特图</td><td>xmermaid 渲染后，再尝试 Mermaid.js 以保留类成员、关系基数、状态标记、分支和日期等细节；Mermaid.js 失败时回退到 xmermaid 结果</td></tr>
+                <tr><td>流程图、时序图、饼图、思维导图、旅程图、象限图、看板、架构图等</td><td>由 xmermaid 1.0.0 主渲染</td></tr>
+                <tr><td>类图、ER 图、状态图、Git 图、时间线、甘特图</td><td>xmermaid 1.0.0 渲染后，再尝试 Mermaid.js 以获得更接近官方布局的细节；Mermaid.js 失败时回退到 xmermaid 结果</td></tr>
                 <tr><td>独立 <code>.mermaid</code> / <code>.mmd</code> 文件</td><td><code>.mermaid</code> 始终作为图表源码渲染；<code>.mmd</code> 自动判断是图表还是 MultiMarkdown 文档</td></tr>
               </tbody>
             </table>
@@ -552,7 +553,7 @@ try {
               <thead><tr><th>脚本</th><th>验证内容</th></tr></thead>
               <tbody>
                 <tr><td><code>tests/webview.ps1</code></td><td>在独立 WPF 窗口中按宿主 <code>IViewer</code> 契约加载插件，检查优先级与扩展名判断、Markdown/图表/公式/独立 <code>.mmd</code>、本地图片（含 URL 编码空格）、超限提示、侧栏跳转，以及加载过程中关闭面板的安全性</td></tr>
-                <tr><td><code>tests/browser.js</code></td><td>Playwright 检查按需加载、双引擎图表覆盖、公式数量、<code>.mmd</code>/<code>.mermaid</code>、重复标题锚点、侧栏与窄屏行为、错误隔离与安全拦截、源码/原始大小切换以及明暗主题</td></tr>
+                <tr><td><code>tests/browser.js</code></td><td>Playwright 检查按需加载、双引擎图表覆盖、xmermaid 1.0 新图表别名、公式数量、<code>.mmd</code>/<code>.mermaid</code>、重复标题锚点、侧栏与窄屏行为、错误隔离与安全拦截、源码/原始大小切换以及明暗主题</td></tr>
                 <tr><td><code>tests/quicklook.ps1</code></td><td>在真实 QuickLook 进程中通过 Toggle/Switch 打开 15 种扩展名，核对 Plus 页面地址与图表数量</td></tr>
               </tbody>
             </table>
@@ -617,7 +618,7 @@ npx --yes serve docs</code></pre></div>
                 <tr><td>DOMPurify</td><td>3.5.1</td><td>HTML 白名单清理</td><td>Apache-2.0 / MPL-2.0</td></tr>
                 <tr><td>highlight.js</td><td>11.9.0</td><td>代码高亮</td><td>BSD-3-Clause</td></tr>
                 <tr><td>Mermaid</td><td>随 <code>Resources/js/mermaid.min.js</code> 分发</td><td>图表回退渲染</td><td>MIT</td></tr>
-                <tr><td>xmermaid</td><td>0.4.3</td><td>主图表渲染引擎（含 WASM）</td><td>MIT</td></tr>
+                <tr><td>xmermaid</td><td>1.0.0</td><td>主图表渲染引擎（含 WASM）</td><td>MIT</td></tr>
                 <tr><td>MathJax</td><td>4.0.6</td><td>TeX 公式排版（SVG 输出）</td><td>Apache-2.0</td></tr>
                 <tr><td>github-markdown-css</td><td>5.8.1</td><td>页面基础样式</td><td>MIT</td></tr>
                 <tr><td>highlight.js GitHub 主题</td><td>随 <code>highlight-github.min.css</code> 分发</td><td>代码块亮色主题</td><td>MIT</td></tr>
