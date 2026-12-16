@@ -2,9 +2,9 @@
 
 **Windows QuickLook 的离线 Markdown 预览插件** — 选中文件按空格，即可在同一页查看目录、Mermaid 图表、MathJax 公式、表格、代码高亮和本地图片。
 
-[在线文档（GitHub Pages）](https://evangwt.github.io/QuickLook.Plugin.MarkdownViewerPlus/) · [GitHub 仓库](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus) · [安装](#安装) · [使用](#使用) · [常见问题](#常见问题faq)
+[在线文档（GitHub Pages）](https://evangwt.github.io/QuickLook.Plugin.MarkdownViewerPlus/) · [下载 v1.3.0](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus/releases/latest) · [GitHub 仓库](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus) · [安装](#安装) · [使用](#使用) · [常见问题](#常见问题faq)
 
-![平台：Windows 10/11](docs/images/badges/platform.svg) ![QuickLook 4.6](docs/images/badges/quicklook.svg) ![.NET Framework 4.6.2](docs/images/badges/dotnet.svg) ![隐私：100% 离线](docs/images/badges/offline.svg) ![版本 1.3.0](docs/images/badges/version.svg)
+![平台：Windows 10/11](docs/images/badges/platform.svg) ![QuickLook 4.6](docs/images/badges/quicklook.svg) ![.NET Framework 4.6.2](docs/images/badges/dotnet.svg) ![隐私：100% 离线](docs/images/badges/offline.svg) [![版本 1.3.0](docs/images/badges/version.svg)](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus/releases/tag/v1.3.0)
 
 QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows QuickLook 的离线 Markdown 预览插件，适合快速查看项目 README、技术文档、API Blueprint（`.apib`）、MultiMarkdown（`.mmd`）和独立 Mermaid 图表文件。插件内置 markdown-it、DOMPurify、highlight.js、MathJax 与 xmermaid 1.0.0 / Mermaid.js 双引擎，支持侧栏目录、代码复制、明暗主题和相对路径本地图片；所有脚本、样式与 WASM 随插件分发，预览过程不发起网络请求。
 
@@ -75,7 +75,7 @@ QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows Qui
 
 ### 方式一：使用安装包
 
-1. 准备安装包 `dist\QuickLook.Plugin.MarkdownViewerPlus.qlplugin`。`dist\` 是构建产物目录，不随仓库提交；克隆仓库后先按[构建安装包](#构建安装包)生成，或使用已有的发布包。
+1. 下载 [最新发布版 v1.3.0](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus/releases/tag/v1.3.0) 中的 `QuickLook.Plugin.MarkdownViewerPlus.qlplugin`。也可以克隆仓库后按[构建安装包](#构建安装包)自行生成 `dist\QuickLook.Plugin.MarkdownViewerPlus.qlplugin`。
 2. 在资源管理器中选中 `.qlplugin` 文件并按空格，在 QuickLook 中按提示安装；也可以使用下面的脚本方式。
 3. 完全退出 QuickLook 并重新启动，使新插件生效。
 
@@ -311,6 +311,7 @@ npx --yes serve docs
 
 ### 2026-12-16
 
+- 发布 [v1.3.0](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus/releases/tag/v1.3.0)，提供 `.qlplugin` 安装包与 `.sha256` 校验文件。
 - 升级 xmermaid 到 1.0.0，对齐 Mermaid 11.16.0 图表目录，覆盖 30 类图表。
 - 新增 `quadrantChart`、`requirementDiagram`、`C4*`、`zenuml`、`sankey-beta`、`xychart-beta`、`block-beta`、`packet-beta`、`kanban`、`architecture-beta`、`radar-beta` 等代码块语言别名。
 - 新增 [xmermaid 1.0 图表示例](test-samples/xmermaid.md) 与配套截图，并补充浏览器验收测试。
