@@ -79,7 +79,7 @@ async page => {
         const blocked = await preview('blocked.md', '~~~mermaid\ngraph TD\nA-->B\nclick A "javascript:alert(1)"\n~~~');
         check(blocked.failures.length === 1 && !resources.includes('/js/mermaid.min.js'), 'unsafe fallback');
         check(await page.locator('#ql-outline').isHidden(), 'no headings');
-        const v1 = await preview('xmermaid-v1.md', [
+        const v11 = await preview('xmermaid-v11.md', [
             '~~~kanban', 'Todo[待办]', '  task[查看文档]', '~~~', '',
             '~~~quadrantChart', '  x-axis 低 --> 高', '  y-axis 低 --> 高', '  quadrant-1 立即发布', '  文档: [0.8, 0.7]', '~~~', '',
             '~~~architecture-beta', '  service api(server)[API]', '~~~', '',
@@ -87,9 +87,9 @@ async page => {
             '~~~sankey-beta', '  A,B,1', '~~~', '',
             '~~~xychart-beta', '  x-axis [a, b]', '  y-axis 0 --> 10', '  bar [1, 2]', '~~~'
         ].join('\n'));
-        check(v1.engines.length === 6 && v1.engines.every(e => e === 'xmermaid') && v1.failures.length === 0, 'xmermaid 1.0 aliases: ' + JSON.stringify(v1));
+        check(v11.engines.length === 6 && v11.engines.every(e => e === 'xmermaid') && v11.failures.length === 0, 'xmermaid 1.1 aliases: ' + JSON.stringify(v11));
         const v1Sample = await preview('xmermaid.md');
-        check(v1Sample.engines.length === 6 && v1Sample.engines.every(e => e === 'xmermaid') && v1Sample.failures.length === 0, 'xmermaid 1.0 sample: ' + JSON.stringify(v1Sample));
+        check(v1Sample.engines.length === 8 && v1Sample.engines.every(e => e === 'xmermaid') && v1Sample.failures.length === 0, 'xmermaid 1.1 sample: ' + JSON.stringify(v1Sample));
         const side = page.locator('#ql-sections');
         const toggle = page.locator('#ql-outline button');
         await page.setViewportSize({width: 1000, height: 600});

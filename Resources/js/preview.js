@@ -4,7 +4,16 @@
     const content = document.getElementById('content');
     const dark = matchMedia('(prefers-color-scheme: dark)').matches;
     const scripts = new Map();
-    const sdk = () => import('./xmermaid/xmermaid.esm.js');
+    let sdkPromise;
+    function initXmermaidWasm(lib) {
+        // 1.1 loads WASM during support detection, before render options are read.
+        const url = new URL('./js/xmermaid/xmermaid_wasm_bg.wasm', location.href);
+        return lib.initWasm({ wasmUrl: url, fetch: target => fetch(target) });
+    }
+    function sdk() {
+        return sdkPromise ||= import('./xmermaid/xmermaid.esm.js')
+            .then(async lib => (await initXmermaidWasm(lib), lib));
+    }
 
     function loadScript(url) {
         if (!scripts.has(url)) {
@@ -229,7 +238,12 @@
         block: 'block-beta', 'block-beta': 'block-beta',
         packet: 'packet-beta', 'packet-beta': 'packet-beta', kanban: 'kanban',
         architecture: 'architecture-beta', 'architecture-beta': 'architecture-beta',
-        radar: 'radar-beta', 'radar-beta': 'radar-beta'
+        radar: 'radar-beta', 'radar-beta': 'radar-beta',
+        usecase: 'usecase-beta', 'usecase-beta': 'usecase-beta',
+        railroad: 'railroad-ebnf-beta', 'railroad-ebnf': 'railroad-ebnf-beta',
+        'railroad-ebnf-beta': 'railroad-ebnf-beta', 'railroad-abnf': 'railroad-abnf-beta',
+        'railroad-abnf-beta': 'railroad-abnf-beta', 'railroad-peg': 'railroad-peg-beta',
+        'railroad-peg-beta': 'railroad-peg-beta'
     };
 
     function diagramSource(lib, text, lang) {
@@ -261,12 +275,14 @@
         document.body.append(scratch);
         try {
             const preset = dark ? lib.DARK_THEME : lib.LIGHT_THEME;
-            const renderer = new lib.XMermaid({ container: scratch, theme: {
+            const theme = {
                 ...preset, colors: { ...preset.colors, background: dark ? '#0d1117' : '#ffffff' }
-            } });
+            };
+            const renderer = new lib.XMermaid({ container: scratch, theme });
+            const options = { theme, securityLevel: 'strict' };
             let primary, failure;
             try {
-                const { svg, diagramType } = await renderer.renderToSVGElement(source, { securityLevel: 'strict' });
+                const { svg, diagramType } = await renderer.renderToSVGElement(source, options);
                 fitSvg(svg, scratch);
                 primary = { svg, engine: 'xmermaid' };
                 // Prefer Mermaid.js for these families when it can give a richer layout; xmermaid remains the fallback.

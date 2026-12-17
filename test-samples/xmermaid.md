@@ -1,6 +1,6 @@
-# xmermaid 1.0 图表示例
+# xmermaid 1.1 图表示例
 
-本文件演示 xmermaid 1.0.0 支持的图表语言别名。使用 QuickLook 预览时，每个代码块都会由 xmermaid 主引擎渲染。
+本文件演示 xmermaid 1.1.1 支持的图表语言别名。使用 QuickLook 预览时，每个代码块都会由 xmermaid 主引擎渲染。
 
 ## 看板（kanban）
 
@@ -11,7 +11,7 @@
   Doing[进行中]
     test[验证图表渲染]
   Done[已完成]
-    upgrade[升级 xmermaid 1.0.0]
+    upgrade[升级 xmermaid 1.1.1]
 ```
 
 ## 象限图（quadrantChart）
@@ -66,4 +66,33 @@ Markdown 渲染,本地图片,25
     x-axis [流程图, 时序图, 公式, 代码高亮]
     y-axis "耗时" 0 --> 120
     bar [42, 38, 55, 28]
+```
+
+## 用例图（usecase-beta）
+
+```usecase-beta
+direction LR
+actor Visitor
+actor Staff
+systemBoundary Entry
+ Visit("Check in")
+ Confirm("Confirm booking")
+end
+systemBoundary Service
+ Review("Review booking")
+end
+Visitor --> Visit
+Visit ..> : include Confirm
+Visitor --> Review
+Staff --> Review
+```
+
+## 铁路语法图（railroad-ebnf-beta）
+
+```railroad-ebnf-beta
+title "Grammar"
+accTitle: Example grammar
+accDescr: Use a sign or a word
+sign = "+" | "-" ;
+main ::= sign , " " , "ok" | "<literal>&" ;
 ```

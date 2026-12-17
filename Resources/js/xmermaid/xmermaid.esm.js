@@ -1,3 +1,155 @@
+const property = /^([\w-]+|'[\w-]+'|"[\w-]+")\s*:\s*(.*)$/;
+function part(line) {
+    const match = property.exec(line.text);
+    return [match?.[1]?.replace(/^['"]|['"]$/g, '') ?? '', match?.[2]?.trim() ?? ''];
+}
+function scoped(lines, owner) {
+    const start = lines.indexOf(owner) + 1;
+    const stop = lines.findIndex((l, i) => i >= start && l.indent <= owner.indent);
+    const descendants = lines.slice(start, stop < 0 ? undefined : stop);
+    const indent = descendants[0]?.indent;
+    return descendants.filter(l => l.indent === indent);
+}
+function readExplicitGrid(source) {
+    let offset = 0;
+    const lines = source.split('\n').map((raw, i) => {
+        const text = raw.trim();
+        const indent = raw.length - raw.trimStart().length;
+        const result = { text, start: offset + indent, line: i + 1, indent };
+        offset += raw.length + 1;
+        return result;
+    }).filter(l => l.text && !l.text.startsWith('#') && !l.text.startsWith('%%'));
+    if (lines[0]?.text !== '---')
+        return undefined;
+    const close = lines.findIndex((l, i) => i > 0 && l.text === '---');
+    if (close < 0)
+        return undefined;
+    const yaml = lines.slice(1, close);
+    const base = Math.min(...yaml.map(l => l.indent));
+    const config = yaml.find(l => l.indent === base && part(l)[0] === 'config');
+    if (!config)
+        return undefined;
+    const configEntries = scoped(yaml, config);
+    const scalar = configEntries.find(l => part(l)[0] === 'layout');
+    const compact = part(config)[1];
+    const gridName = /^(?:grid|"grid"|'grid')(?:\s+#.*)?$/;
+    const wantsInline = /(?:^|[{,])\s*["']?layout["']?\s*:\s*(?:"grid"|'grid'|grid)(?=\s*[,}])/.test(compact);
+    if (!(scalar && gridName.test(part(scalar)[1])) && !wantsInline)
+        return undefined;
+    const site = scalar ?? config;
+    const range = { startOffset: site.start, endOffset: site.start + site.text.length, startLine: site.line, endLine: site.line, startColumn: site.indent + 1, endColumn: site.indent + site.text.length + 1 };
+    const info = { range, rowGap: 50, colGap: 50, cells: new Map() };
+    const fail = (error) => ({ ...info, error });
+    if (wantsInline)
+        return fail('Use a structured grid placement map; inline configuration is not supported.');
+    const fields = configEntries.filter(l => part(l)[0] === 'grid');
+    const grid = fields[0];
+    if (!grid || fields.length !== 1 || part(grid)[1])
+        return fail('Every node needs an explicit row and column in config.grid.placements.');
+    const entries = scoped(yaml, grid);
+    const seen = new Set();
+    for (const entry of entries) {
+        const [key, content] = part(entry);
+        if (seen.has(key))
+            return fail('Duplicate grid field: ' + key);
+        seen.add(key);
+        if (key === 'rowGap' || key === 'columnGap') {
+            const value = content.replace(/\s+#.*$/, '');
+            if (!/^\d+(?:\.\d+)?$/.test(value) || !Number.isFinite(Number(value)) || Number(value) > 1000)
+                return fail('Invalid grid spacing: ' + key);
+            if (key === 'rowGap')
+                info.rowGap = Number(value);
+            else
+                info.colGap = Number(value);
+        }
+        else if (key !== 'placements') {
+            return fail('Unsupported grid field: ' + (key || entry.text));
+        }
+    }
+    const placements = entries.find(l => part(l)[0] === 'placements');
+    if (!placements || part(placements)[1])
+        return fail('Every node needs an explicit row and column.');
+    for (const entry of scoped(yaml, placements)) {
+        const [id, content] = part(entry);
+        const record = /^\{(.*)\}(?:\s+#.*)?$/.exec(content);
+        if (!id || info.cells.has(id) || !record || id.startsWith('__'))
+            return fail('Invalid or duplicate grid placement for: ' + id);
+        const fields = new Map();
+        for (const field of record[1].split(',')) {
+            const p = /^\s*(row|column)\s*:\s*([+-]?\d+(?:\.0+)?)\s*$/.exec(field);
+            if (!p || fields.has(p[1]) || !Number.isSafeInteger(Number(p[2])))
+                return fail('Grid row and column must be unquoted safe integers: ' + id);
+            fields.set(p[1], Number(p[2]));
+        }
+        if (fields.size !== 2 || scoped(yaml, entry).length)
+            return fail('Only complete single-cell placement is supported: ' + id);
+        info.cells.set(id, { row: fields.get('row'), col: fields.get('column') });
+    }
+    if (!info.cells.size)
+        return fail('Grid placement map is empty.');
+    return info;
+}
+function placeExplicitGrid(layout, cfg, padding) {
+    if (!layout.nodes.length || layout.subgraph_boxes?.length || cfg.cells.size !== layout.nodes.length) {
+        return 'Grid needs a complete explicit map for flat nodes; nested groups and automatic placement are not supported.';
+    }
+    const occupied = new Set();
+    const rows = new Map();
+    const cols = new Map();
+    for (const node of layout.nodes) {
+        const cell = cfg.cells.get(node.id);
+        if (!cell || node.hidden)
+            return 'No explicit grid placement for node: ' + node.id;
+        const key = cell.row + ':' + cell.col;
+        if (occupied.has(key))
+            return 'Shared grid cells are not supported yet: ' + node.id;
+        occupied.add(key);
+        rows.set(cell.row, Math.max(rows.get(cell.row) ?? 0, node.bounds.height));
+        cols.set(cell.col, Math.max(cols.get(cell.col) ?? 0, node.bounds.width));
+    }
+    function offsets(spans, gap) {
+        let offset = padding;
+        return new Map([...spans.keys()].sort((a, b) => a - b).map(track => {
+            const current = offset;
+            offset += spans.get(track) + gap;
+            return [track, current];
+        }));
+    }
+    const top = offsets(rows, cfg.rowGap), left = offsets(cols, cfg.colGap);
+    const nodes = layout.nodes.map(node => {
+        const cell = cfg.cells.get(node.id);
+        const { width, height } = node.bounds;
+        const x = left.get(cell.col) + (cols.get(cell.col) - width) / 2;
+        const y = top.get(cell.row) + (rows.get(cell.row) - height) / 2;
+        return { ...node, bounds: { x, y, width, height }, center: { x: x + width / 2, y: y + height / 2 }, icon: node.icon && {
+                ...node.icon, bounds: { ...node.icon.bounds, x: node.icon.bounds.x + x - node.bounds.x, y: node.icon.bounds.y + y - node.bounds.y },
+            } };
+    });
+    const byId = new Map(nodes.map(n => [n.id, n]));
+    const edges = [];
+    for (const old of layout.edges) {
+        const from = byId.get(old.from), to = byId.get(old.to);
+        if (!from || !to || from === to || old.source_group || old.target_group)
+            return 'Only direct flat grid edges are supported.';
+        const f = cfg.cells.get(old.from), t = cfg.cells.get(old.to);
+        if (f.row !== t.row && f.col !== t.col)
+            return 'Diagonal grid routing is not supported: ' + old.from + ' → ' + old.to;
+        const blocked = [...cfg.cells].some(([id, c]) => id !== old.from && id !== old.to
+            && (f.row === t.row ? c.row === f.row && c.col > Math.min(f.col, t.col) && c.col < Math.max(f.col, t.col)
+                : c.col === f.col && c.row > Math.min(f.row, t.row) && c.row < Math.max(f.row, t.row)));
+        if (blocked)
+            return 'Grid edge would cross an unrelated cell: ' + old.from + ' → ' + old.to;
+        // Discard all stale pre-grid geometry, but never the original relation,
+        // cardinalities, styles, direction, or label.
+        const { source_boundary, target_boundary, path_end, final_tangent_angle, label_anchor, label_position, ...semantics } = old;
+        edges.push({ ...semantics, waypoints: [from.center, to.center], geometry_version: 1 });
+    }
+    return { ...layout, nodes, edges, dimensions: {
+            width: nodes.reduce((last, n) => Math.max(last, n.bounds.x + n.bounds.width), 0) + padding,
+            height: nodes.reduce((last, n) => Math.max(last, n.bounds.y + n.bounds.height), 0) + padding,
+        } };
+}
+
 const DEFAULT_THEME = {
     name: 'default',
     colors: {
@@ -76,6 +228,427 @@ function createTheme(overrides = {}) {
     return { ...DEFAULT_THEME, ...overrides };
 }
 
+/** Display formatting only: raw values still determine every rectangle. */
+function makeTreemapFormatter(pattern) {
+    const currency = pattern.startsWith('$');
+    const special = pattern === '$0,0';
+    const value = special ? ',' : currency ? pattern.slice(1) : pattern;
+    const precision = /^(,?)\.([0-6])([f%])$/.exec(value);
+    if (!precision && value !== ',' && !(currency && value === ''))
+        return undefined;
+    const decimals = precision ? Number(precision[2]) : undefined;
+    const options = {
+        style: precision?.[3] === '%' ? 'percent' : 'decimal',
+        useGrouping: value.startsWith(','),
+        ...(decimals === undefined
+            ? { maximumSignificantDigits: 12 }
+            : { minimumFractionDigits: decimals, maximumFractionDigits: decimals }),
+    };
+    const formatter = new Intl.NumberFormat('en-US', options);
+    return number => (currency ? '$' : '') + formatter.format(number);
+}
+/** Choose readable ink against known, composited SVG colors. */
+function treemapReadableInk(fill, backdrop, opacity) {
+    const rgb = (value) => {
+        const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value)?.[1];
+        if (!hex)
+            return undefined;
+        const six = hex.length === 3 ? Array.from(hex, digit => digit + digit).join('') : hex;
+        return [0, 2, 4].map(index => parseInt(six.slice(index, index + 2), 16) / 255);
+    };
+    const color = rgb(fill), bg = rgb(backdrop);
+    if (!color || !bg)
+        return undefined;
+    const linear = color.map((channel, index) => {
+        const mix = channel * opacity + bg[index] * (1 - opacity);
+        return mix <= 0.04045 ? mix / 12.92 : ((mix + 0.055) / 1.055) ** 2.4;
+    });
+    const surface = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+    return (surface + .05) / .05 >= 1.05 / (surface + .05) ? '#000000' : '#ffffff';
+}
+
+const ns = 'http://www.w3.org/2000/svg';
+const EPS = .05;
+const number = (element, key) => Number(element.getAttribute(key));
+const rectangle = (el) => ({
+    x: number(el, 'x'), y: number(el, 'y'), width: number(el, 'width'), height: number(el, 'height'),
+});
+const bounds = (points) => {
+    const xs = points.map(p => p.x), ys = points.map(p => p.y);
+    return { x: Math.min(...xs), y: Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) };
+};
+const intersects$1 = (a, b, pad = 0) => a.x < b.x + b.width + pad && b.x < a.x + a.width + pad
+    && a.y < b.y + b.height + pad && b.y < a.y + a.height + pad;
+// Each Bézier lies inside its control-point hull. Reserving the bounding box of
+// each hull is conservative, and works before attachment or in DOM-only export.
+function pathHulls(path) {
+    const bits = (path.getAttribute('d') ?? '').trim().split(/\s+/);
+    if (bits.shift() !== 'M')
+        return;
+    let i = 0;
+    const coordinate = () => Number(bits[i++]);
+    const point = () => ({ x: coordinate(), y: coordinate() });
+    let previous = point();
+    const result = [];
+    while (i < bits.length) {
+        let steps;
+        switch (bits[i++]) {
+            case 'L':
+                steps = [point()];
+                break;
+            case 'H':
+                steps = [{ x: coordinate(), y: previous.y }];
+                break;
+            case 'V':
+                steps = [{ x: previous.x, y: coordinate() }];
+                break;
+            case 'Q':
+                steps = [point(), point()];
+                break;
+            case 'C':
+                steps = [point(), point(), point()];
+                break;
+            default: return;
+        }
+        if (![previous, ...steps].every(p => Number.isFinite(p.x) && Number.isFinite(p.y)))
+            return;
+        result.push(bounds([previous, ...steps]));
+        previous = steps.at(-1);
+    }
+    return result.length ? result : undefined;
+}
+function markerBounds$1(edge) {
+    return Array.from(edge.querySelectorAll('g[data-er-end] line, g[data-er-end] circle')).map(el => {
+        if (el.localName === 'line')
+            return bounds([{ x: number(el, 'x1'), y: number(el, 'y1') }, { x: number(el, 'x2'), y: number(el, 'y2') }]);
+        const x = number(el, 'cx'), y = number(el, 'cy'), r = number(el, 'r');
+        return { x: x - r, y: y - r, width: r * 2, height: r * 2 };
+    });
+}
+function avoidErCaptionMasks(svg, nodes, stroke) {
+    const groups = Array.from(svg.querySelectorAll('g.edge'));
+    if (!groups.length || groups.length > 128)
+        return;
+    // Bound this isolated visual repair. No edited geometry is emitted if any
+    // obstacle path has an unsupported representation.
+    const markers = groups.map(markerBounds$1).flat();
+    const routes = groups.map(group => {
+        const p = group.querySelector(':scope > path');
+        return p && pathHulls(p);
+    });
+    const boxes = groups.map(group => group.querySelector(':scope > rect'));
+    const [vx, vy, vw, vh] = (svg.getAttribute('viewBox') ?? '').split(/\s+/).map(Number);
+    if ([vx, vy, vw, vh].some(v => !Number.isFinite(v)))
+        return;
+    let unresolved = 0;
+    for (const [i, label] of boxes.entries()) {
+        if (!label)
+            continue;
+        const old = rectangle(label);
+        if (!markers.some(mark => intersects$1(old, mark, 1)))
+            continue;
+        const group = groups[i], route = routes[i];
+        const text = group.querySelector(':scope > text');
+        const from = group.querySelector('[data-er-end="source"]'), to = group.querySelector('[data-er-end="target"]');
+        if (routes.some(r => !r) || !route || !text || !from || !to) {
+            unresolved++;
+            continue;
+        }
+        const a = { x: number(from, 'data-center-x'), y: number(from, 'data-center-y') };
+        const z = { x: number(to, 'data-center-x'), y: number(to, 'data-center-y') };
+        const horizontal = Math.abs(a.y - z.y) < EPS && route.every(b => b.height < EPS && Math.abs(b.y - a.y) < EPS);
+        const vertical = Math.abs(a.x - z.x) < EPS && route.every(b => b.width < EPS && Math.abs(b.x - a.x) < EPS);
+        if (!horizontal && !vertical) {
+            unresolved++;
+            continue;
+        }
+        const cx = old.x + old.width / 2, cy = old.y + old.height / 2;
+        const attach = horizontal ? { x: cx, y: a.y } : { x: a.x, y: cy };
+        const along = horizontal ? 'x' : 'y';
+        if (Math.min(a[along], z[along]) + 15 > attach[along] || Math.max(a[along], z[along]) - 15 < attach[along]) {
+            unresolved++;
+            continue;
+        }
+        const obstacles = [
+            ...nodes, ...markers, ...routes.flatMap((r, j) => i === j ? [] : r ?? []),
+            ...boxes.flatMap((box, j) => i === j || !box ? [] : [rectangle(box)]),
+            ...Array.from(svg.querySelectorAll('line[data-er-caption-leader]')).map(el => bounds([
+                { x: number(el, 'x1'), y: number(el, 'y1') }, { x: number(el, 'x2'), y: number(el, 'y2') },
+            ])),
+        ];
+        let placed = false;
+        for (const clearance of [8, 13, 19, 26]) {
+            for (const sign of [-1, 1]) {
+                const end = horizontal ? { x: cx, y: a.y + sign * clearance } : { x: a.x + sign * clearance, y: cy };
+                const next = horizontal
+                    ? { ...old, y: end.y - (sign < 0 ? old.height : 0) }
+                    : { ...old, x: end.x - (sign < 0 ? old.width : 0) };
+                const leaderBox = bounds([attach, end]);
+                if (next.x < vx + 1 || next.y < vy + 1 || next.x + next.width > vx + vw - 1 || next.y + next.height > vy + vh - 1
+                    || obstacles.some(b => intersects$1(next, b, 2) || intersects$1(leaderBox, b, 1.25))
+                    || route.some(b => intersects$1(next, b, 2)))
+                    continue;
+                const shift = { x: next.x - old.x, y: next.y - old.y };
+                for (const dim of ['x', 'y']) {
+                    if (!shift[dim])
+                        continue;
+                    label.setAttribute(dim, String(next[dim]));
+                    for (const line of [text, ...Array.from(text.querySelectorAll('tspan'))]) {
+                        if (line.hasAttribute(dim))
+                            line.setAttribute(dim, String(number(line, dim) + shift[dim]));
+                    }
+                }
+                const leader = document.createElementNS(ns, 'line');
+                for (const [attr, value] of Object.entries({ x1: attach.x, y1: attach.y, x2: end.x, y2: end.y }))
+                    leader.setAttribute(attr, String(value));
+                leader.setAttribute('stroke', stroke);
+                leader.setAttribute('stroke-width', '1');
+                leader.setAttribute('data-er-caption-leader', '');
+                group.insertBefore(leader, label);
+                placed = true;
+                break;
+            }
+            if (placed)
+                break;
+        }
+        if (!placed)
+            unresolved++;
+    }
+    if (unresolved)
+        svg.setAttribute('data-er-caption-collisions', String(unresolved));
+}
+
+// Keep these contour parameters in sync with the Rust flowchart layout.
+const waveInset = 8;
+const waveRise = 10;
+const pageOffset = 7;
+const ruleInset = 10;
+const tagSize = 14;
+function isPaperShape(shape) {
+    return shape === 'Document' || shape === 'LinedDocument' || shape === 'StackedDocument' || shape === 'TaggedDocument';
+}
+/** Back-to-front paint order, with the first page top-right. */
+function sheets(bounds, shape) {
+    if (shape !== 'StackedDocument')
+        return [bounds];
+    const spread = 2 * pageOffset;
+    return [2, 1, 0].map(i => ({
+        x: bounds.x + i * pageOffset,
+        y: bounds.y + (2 - i) * pageOffset,
+        width: bounds.width - spread,
+        height: bounds.height - spread,
+    }));
+}
+function waveY(page, x) {
+    const u = (x - page.x) / page.width;
+    // X controls at 1/3 and 2/3 make the Bézier parameter linear in X.
+    return page.y + page.height - waveInset + 3 * waveRise * u * (1 - u) * (1 - 2 * u);
+}
+/** Clip the edge to the union of the visible sheets, not to a bounding rectangle. */
+function paperPort(bounds, shape, center, boxPort) {
+    const pages = sheets(bounds, shape);
+    const dx = boxPort.x - center.x, dy = boxPort.y - center.y;
+    const at = (t) => ({ x: center.x + dx * t, y: center.y + dy * t });
+    const contains = ({ x, y }) => pages.some(p => x >= p.x - 1e-7 && x <= p.x + p.width + 1e-7 && y >= p.y - 1e-7 && y <= waveY(p, x));
+    if (contains(boxPort))
+        return boxPort;
+    let lo = 0, hi = 1;
+    for (let i = 0; i < 30; i++) {
+        const t = (lo + hi) / 2;
+        if (contains(at(t)))
+            lo = t;
+        else
+            hi = t;
+    }
+    return at((lo + hi) / 2);
+}
+function paperCaption(bounds, shape) {
+    const page = sheets(bounds, shape).at(-1);
+    const dx = shape === 'LinedDocument' ? ruleInset : shape === 'TaggedDocument' ? -tagSize : 0;
+    return { x: page.x + (page.width + dx) / 2, y: page.y + (page.height - waveInset) / 2 };
+}
+function paperGeometry(bounds, shape) {
+    const pages = sheets(bounds, shape);
+    const paths = pages.map(p => {
+        const { x, y, width: w } = p, right = x + w, base = y + p.height - waveInset;
+        return ["M", x, y, "H", right, "V", base, "C", x + 2 * w / 3, base - waveRise, x + w / 3, base + waveRise, x, base, "Z"].join(' ');
+    });
+    const p = pages.at(-1);
+    const right = p.x + p.width;
+    const rule = shape === 'LinedDocument'
+        ? "M " + (p.x + ruleInset) + " " + p.y + " V " + waveY(p, p.x + ruleInset)
+        : shape === 'TaggedDocument'
+            ? "M " + (right - tagSize) + " " + waveY(p, right - tagSize) + " L " + right + " " + (waveY(p, right) - tagSize)
+            : undefined;
+    return { paths, rule };
+}
+
+function isWorkshopPolygon(s) {
+    return s === 'FlippedTriangle' || s === 'SlopedRectangle' || s === 'StackedProcess'
+        || s === 'CollateHourglass' || s === 'ExtractTriangle' || s === 'LoopLimit';
+}
+const stackStep = 7;
+const stackSize = 2 * stackStep;
+const tapeInset = 7;
+const wave = 10;
+function processLayers({ x, y, width, height }) {
+    return [2, 1, 0].map(n => ({
+        x: x + n * stackStep, y: y + (2 - n) * stackStep,
+        width: width - stackSize, height: height - stackSize,
+    }));
+}
+function workshopPolygon({ x, y, width: w, height: h }, shape) {
+    const r = x + w, b = y + h, s = stackStep;
+    const corners = shape === 'FlippedTriangle' ? [[x, y], [r, y], [x + w / 2, b]]
+        : shape === 'CollateHourglass' ? [[x, y], [r, y], [x, b], [r, b]]
+            : shape === 'ExtractTriangle' ? [[x + w / 2, y], [r, b], [x, b]]
+                : shape === 'LoopLimit' ? [[x + .1 * w, y], [r - .1 * w, y], [r, y + .2 * h], [r, b], [x, b], [x, y + .2 * h]]
+                    : shape === 'SlopedRectangle' ? [[x, y + .2 * h], [r, y], [r, b], [x, b]]
+                        : [
+                            [x + 2 * s, y], [r, y], [r, b - 2 * s], [r - s, b - 2 * s], [r - s, b - s], [r - 2 * s, b - s],
+                            [r - 2 * s, b], [x, b], [x, y + 2 * s], [x + s, y + 2 * s], [x + s, y + s], [x + 2 * s, y + s],
+                        ];
+    return corners.map(([x, y]) => ({ x, y }));
+}
+function workshopCaption(bounds, shape, center) {
+    switch (shape) {
+        case 'FlippedTriangle': return { ...center, y: bounds.y + bounds.height / 4 };
+        case 'ExtractTriangle': return { ...center, y: bounds.y + bounds.height * .75 };
+        case 'SlopedRectangle': return { ...center, y: center.y + bounds.height * .05 };
+        case 'StackedProcess': return { x: center.x - stackStep, y: center.y + stackStep };
+        default: return center;
+    }
+}
+function tapeEdge(x, bounds, baseline) {
+    const u = (x - bounds.x) / bounds.width;
+    return baseline + 3 * wave * u * (1 - u) * (1 - 2 * u);
+}
+function tapePort(bounds, center, boxPort) {
+    const { x, y, width, height } = bounds;
+    const dx = boxPort.x - center.x, dy = boxPort.y - center.y;
+    const at = (t) => ({ x: center.x + dx * t, y: center.y + dy * t });
+    const inside = (p) => p.x >= x - 1e-7 && p.x <= x + width + 1e-7
+        && p.y >= tapeEdge(p.x, bounds, y + tapeInset) && p.y <= tapeEdge(p.x, bounds, y + height - tapeInset);
+    if (inside(boxPort))
+        return boxPort;
+    let lo = 0, hi = 1;
+    for (let i = 0; i < 30; i++) {
+        const t = (lo + hi) / 2;
+        if (inside(at(t)))
+            lo = t;
+        else
+            hi = t;
+    }
+    return at((lo + hi) / 2);
+}
+function tapePath({ x, y, width: w, height: h }) {
+    const r = x + w, c1 = x + w / 3, c2 = x + 2 * w / 3, t = y + tapeInset, b = y + h - tapeInset;
+    return ['M', x, t, 'C', c1, t + wave, c2, t - wave, r, t, 'V', b, 'C', c2, b - wave, c1, b + wave, x, b, 'Z'].join(' ');
+}
+
+function isDeviceShape(shape) {
+    return shape === 'DelayCap' || shape === 'DirectStorage' || shape === 'LinedDisk' || shape === 'CurvedDisplay' || shape === 'StoredData';
+}
+const capRadius = (side) => (side / 2) / (2.5 + side / 50);
+const diskLineGap = (height) => Math.min(12, height * .1);
+function deviceCaption(bounds, shape, center) {
+    if (shape === 'DirectStorage')
+        return { x: center.x - capRadius(bounds.height) / 2, y: center.y };
+    if (shape === 'LinedDisk')
+        return { x: center.x, y: center.y + (capRadius(bounds.width) + diskLineGap(bounds.height)) / 2 };
+    return center;
+}
+/** The same arcs describe the visible shape and its geometric edge ports. */
+function deviceGeometry({ x, y, width: w, height: h }, shape) {
+    const right = x + w, bottom = y + h;
+    if (shape === 'LinedDisk') {
+        const rx = w / 2, ry = capRadius(w), shoulder = y + ry, foot = bottom - ry;
+        const outline = ['M', x, shoulder, 'A', rx, ry, 0, 0, 1, right, shoulder, 'V', foot, 'A', rx, ry, 0, 0, 1, x, foot, 'Z'].join(' ');
+        const seams = [shoulder, shoulder + diskLineGap(h)].map(y0 => ['M', x, y0, 'A', rx, ry, 0, 0, 0, right, y0].join(' '));
+        return { outline, seams };
+    }
+    if (shape === 'StoredData') {
+        const rx = capRadius(h), ry = h / 2;
+        const outline = ['M', x, y, 'H', right, 'A', rx, ry, 0, 0, 0, right, bottom,
+            'H', x, 'A', rx, ry, 0, 0, 0, x, y, 'Z'].join(' ');
+        return { outline, seams: [] };
+    }
+    if (shape === 'DirectStorage') {
+        const rx = capRadius(h), ry = h / 2, left = x + rx, far = right - rx;
+        const outline = ['M', left, y, 'H', far, 'A', rx, ry, 0, 0, 1, far, bottom, 'H', left, 'A', rx, ry, 0, 0, 1, left, y, 'Z'].join(' ');
+        const seams = [['M', far, y, 'A', rx, ry, 0, 0, 0, far, bottom].join(' ')];
+        return { outline, seams };
+    }
+    const r = h / 2, shaft = right - r, point = shape === 'CurvedDisplay' ? x + h / 4 : x;
+    const tip = shape === 'CurvedDisplay' ? ['L', x, y + h / 2] : [];
+    const outline = ['M', point, y, 'H', shaft, 'A', r, r, 0, 0, 1, shaft, bottom, 'H', point, ...tip, 'Z'].join(' ');
+    return { outline, seams: [] };
+}
+function contains$2({ x, y, width: w, height: h }, shape, p) {
+    const dx = p.x - x - w / 2, dy = p.y - y - h / 2;
+    const eps = 1e-7;
+    if (Math.abs(dx) > w / 2 + eps || Math.abs(dy) > h / 2 + eps)
+        return false;
+    if (shape === 'StoredData') {
+        const v = Math.min(1, Math.abs(dy) / (h / 2));
+        return Math.abs(dx) <= w / 2 - capRadius(h) * Math.sqrt(1 - v * v) + eps;
+    }
+    if (shape === 'DirectStorage') {
+        const r = capRadius(h), cap = Math.max(0, Math.abs(dx) - (w / 2 - r));
+        return (cap / r) ** 2 + (dy / (h / 2)) ** 2 <= 1 + eps;
+    }
+    if (shape === 'LinedDisk') {
+        const r = capRadius(w), cap = Math.max(0, Math.abs(dy) - (h / 2 - r));
+        return (cap / r) ** 2 + (dx / (w / 2)) ** 2 <= 1 + eps;
+    }
+    if (shape === 'CurvedDisplay' && p.x < x + Math.abs(dy) / 2 - eps)
+        return false;
+    const r = h / 2, cap = Math.max(0, p.x - (x + w - r));
+    return cap * cap + dy * dy <= r * r + eps;
+}
+function devicePort(bounds, shape, center, boxPort) {
+    if (contains$2(bounds, shape, boxPort))
+        return boxPort;
+    const dx = boxPort.x - center.x, dy = boxPort.y - center.y;
+    const at = (t) => ({ x: center.x + dx * t, y: center.y + dy * t });
+    let lo = 0, hi = 1;
+    for (let i = 0; i < 30; i++) {
+        const t = (lo + hi) / 2;
+        if (contains$2(bounds, shape, at(t)))
+            lo = t;
+        else
+            hi = t;
+    }
+    return at((lo + hi) / 2);
+}
+
+function braceCaption(shape, center) {
+    if (shape === 'BraceLeft')
+        return { ...center, x: center.x + 9 };
+    if (shape === 'BraceRight')
+        return { ...center, x: center.x - 9 };
+    return center;
+}
+function braceStroke(b, side) {
+    const sign = side === 'left' ? 1 : -1;
+    const tip = side === 'left' ? b.x : b.x + b.width;
+    const shoulder = tip + sign * 12;
+    const stem = tip + sign * 6;
+    const top = b.y + 1, bottom = b.y + b.height - 1, mid = b.y + b.height / 2;
+    return `M ${shoulder} ${top} Q ${stem} ${top} ${stem} ${top + 7}
+L ${stem} ${mid - 7} Q ${stem} ${mid} ${tip} ${mid}
+Q ${stem} ${mid} ${stem} ${mid + 7} L ${stem} ${bottom - 7}
+Q ${stem} ${bottom} ${shoulder} ${bottom}`;
+}
+// Keep this silhouette in sync with the WASM port calculation.
+function boltOutline(b) {
+    return [[1, 0], [0, .57], [.6, .57], [0, 1], [1, .43], [.4, .43]]
+        .map(([u, v]) => ({ x: b.x + u * b.width, y: b.y + v * b.height }));
+}
+
+function isFlowCircleSymbol(shape) {
+    return shape === 'SmallStart' || shape === 'FramedStop' || shape === 'FilledJunction' || shape === 'CrossedSummary';
+}
 function sameCoordinate$1(a, b) {
     return Math.abs(a - b) < 1e-6;
 }
@@ -132,17 +705,43 @@ function terminalAngleAtTargetBoundary(targetBoundary, targetBounds, fallbackAng
  * outward by `gap` along the ray direction.
  */
 function truncateAtBounds(from, to, bounds, gap, shape) {
+    if (isFlowCircleSymbol(shape))
+        return truncateAtCircle(from, to, bounds, gap);
+    if (shape === 'LightningBolt')
+        return truncateAtPolygon(from, to, boltOutline(bounds), gap);
+    if (isWorkshopPolygon(shape)) {
+        const points = workshopPolygon(bounds, shape);
+        if (shape !== 'CollateHourglass')
+            return truncateAtPolygon(from, to, points, gap);
+        const hit = truncateAtPolygon(from, to, points, 0);
+        const dx = from.x - to.x, dy = from.y - to.y, length = Math.hypot(dx, dy);
+        return length ? { x: hit.x + dx * gap / length, y: hit.y + dy * gap / length } : hit;
+    }
+    if (isPaperShape(shape) || isDeviceShape(shape) || shape === 'PaperTape') {
+        const outer = truncateAtBounds(from, to, bounds, 0);
+        const hit = shape === 'PaperTape' ? tapePort(bounds, to, outer)
+            : isDeviceShape(shape) ? devicePort(bounds, shape, to, outer) : paperPort(bounds, shape, to, outer);
+        const dx = from.x - to.x, dy = from.y - to.y, length = Math.hypot(dx, dy);
+        return length ? { x: hit.x + dx * gap / length, y: hit.y + dy * gap / length } : hit;
+    }
     switch (shape) {
         case 'Diamond':
             return truncateAtDiamond(from, to, bounds, gap);
         case 'Circle':
             return truncateAtCircle(from, to, bounds, gap);
+        case 'UsecaseEllipse':
+            return truncateAtEllipse(from, to, bounds, gap);
         case 'Hexagon':
             return truncateAtHexagon(from, to, bounds, gap);
         case 'Parallelogram':
             return truncateAtParallelogram(from, to, bounds, gap);
         case 'Trapezoid':
             return truncateAtTrapezoid(from, to, bounds, gap);
+        case 'ParallelogramLeft':
+        case 'TrapezoidTop':
+        case 'LeftNotchedRectangle':
+        case 'Card':
+            return truncateAtPolygon(from, to, flowOutlinePolygon(bounds, shape), gap);
         case 'Stadium':
             return truncateAtStadium(from, to, bounds, gap);
     }
@@ -194,7 +793,29 @@ function truncateAtBounds(from, to, bounds, gap, shape) {
     if (tMax <= 0) {
         return { x: to.x, y: to.y };
     }
-    // Find intersection on original bounds
+    // A horizontal queue uses a rectangle with elliptical end caps.
+    if (shape === 'HorizontalCylinder' && bounds.width > 0 && bounds.height > 0) {
+        const cap = bounds.width * .09;
+        const cx = bounds.x + bounds.width / 2;
+        const cy = bounds.y + bounds.height / 2;
+        const spine = bounds.width / 2 - cap;
+        const inside = (t) => {
+            const u = Math.max(0, Math.abs(to.x + t * dx - cx) - spine) / cap;
+            const v = (to.y + t * dy - cy) / (bounds.height / 2);
+            return u * u + v * v <= 1;
+        };
+        if (inside(0) && !inside(tMax)) {
+            let near = 0, far = tMax;
+            for (let i = 0; i < 24; i++) {
+                const test = (near + far) / 2;
+                if (inside(test))
+                    near = test;
+                else
+                    far = test;
+            }
+            tMax = near;
+        }
+    }
     const hitX = to.x + tMax * dx;
     const hitY = to.y + tMax * dy;
     // Push outward by gap along the ray direction (from to -> from)
@@ -255,6 +876,22 @@ function truncateAtDiamond(from, to, bounds, gap) {
     ];
     return truncateAtPolygon(from, to, vertices, gap);
 }
+function truncateAtEllipse(from, to, bounds, gap) {
+    const width = bounds.width / 2, height = bounds.height / 2;
+    const cx = bounds.x + width, cy = bounds.y + height;
+    const dx = from.x - to.x, dy = from.y - to.y;
+    const ux = dx / width, uy = dy / height;
+    const x = (to.x - cx) / width, y = (to.y - cy) / height;
+    const a = ux * ux + uy * uy, b = x * ux + y * uy, c = x * x + y * y - 1;
+    const disc = b * b - a * c;
+    if (!a || disc < 0)
+        return to;
+    const t = (-b + Math.sqrt(disc)) / a;
+    if (t <= 0)
+        return to;
+    const length = Math.hypot(dx, dy);
+    return { x: to.x + dx * (t + gap / length), y: to.y + dy * (t + gap / length) };
+}
 /**
  * Truncate at a circle boundary.
  */
@@ -293,6 +930,51 @@ function truncateAtCircle(from, to, bounds, gap) {
         x: hitX + (dx / len) * gap,
         y: hitY + (dy / len) * gap,
     };
+}
+/** The same polygon supplies painted points and edge intersections. */
+function flowOutlinePolygon(bounds, shape) {
+    const { x, y, width, height } = bounds;
+    if (shape === 'Card') {
+        const cut = 12;
+        return [
+            { x: x + cut, y }, { x: x + width, y }, { x: x + width, y: y + height },
+            { x, y: y + height }, { x, y: y + cut },
+        ];
+    }
+    if (shape === 'LeftNotchedRectangle') {
+        return [
+            { x, y }, { x: x + width, y }, { x: x + width, y: y + height }, { x, y: y + height },
+            { x: x + leftNotchDepth(bounds), y: y + height / 2 },
+        ];
+    }
+    const inset = width * .15;
+    return [
+        { x, y },
+        { x: shape === 'ParallelogramLeft' ? x + width - inset : x + width, y },
+        { x: shape === 'ParallelogramLeft' ? x + width : x + width - inset, y: y + height },
+        { x: x + inset, y: y + height },
+    ];
+}
+function leftNotchDepth(bounds) {
+    return Math.min(bounds.width, bounds.height) * .25;
+}
+function flowOutlinePort(bounds, shape, boxPort) {
+    if (shape === 'LightningBolt')
+        return truncateAtPolygon(boxPort, { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }, boltOutline(bounds), 0);
+    if (isDeviceShape(shape))
+        return devicePort(bounds, shape, { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }, boxPort);
+    if (isFlowCircleSymbol(shape))
+        return truncateAtCircle(boxPort, { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }, bounds, 0);
+    if (isWorkshopPolygon(shape) || shape === 'PaperTape') {
+        const center = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+        return shape === 'PaperTape' ? tapePort(bounds, center, boxPort) : truncateAtPolygon(boxPort, center, workshopPolygon(bounds, shape), 0);
+    }
+    if (isPaperShape(shape))
+        return paperPort(bounds, shape, { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }, boxPort);
+    if (shape !== 'ParallelogramLeft' && shape !== 'TrapezoidTop' && shape !== 'LeftNotchedRectangle' && shape !== 'Card')
+        return boxPort;
+    const center = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+    return truncateAtPolygon(boxPort, center, flowOutlinePolygon(bounds, shape), 0);
 }
 /**
  * Truncate at a hexagon boundary.
@@ -828,6 +1510,858 @@ function shortBlockPaths(blocks, edges, nodes, theme) {
     return paths;
 }
 
+const CLEARANCE = 4;
+const STEP = 4;
+function vennRegionLabel(sets, members, width, height, preferred, occupied) {
+    const includes = new Set(members);
+    const wanted = sets.filter(s => includes.has(s.id));
+    if (!wanted.length || !Number.isFinite(width + height) || width <= 0 || height <= 0)
+        return undefined;
+    const rx = width / 2;
+    const ry = height / 2;
+    const left = Math.max(...wanted.map(s => s.center.x - s.radius)) + rx + CLEARANCE;
+    const right = Math.min(...wanted.map(s => s.center.x + s.radius)) - rx - CLEARANCE;
+    const top = Math.max(...wanted.map(s => s.center.y - s.radius)) + ry + CLEARANCE;
+    const bottom = Math.min(...wanted.map(s => s.center.y + s.radius)) - ry - CLEARANCE;
+    if (![left, right, top, bottom].every(Number.isFinite) || left > right || top > bottom)
+        return undefined;
+    let best;
+    let bestScore = -Infinity;
+    // Search only the intersection's bounding box. All four label corners must
+    // fit in member circles; the nearest point of the box must miss every other.
+    const test = (x, y) => {
+        const box = { x: x - rx, y: y - ry, width, height };
+        if (occupied.some(b => box.x < b.x + b.width + CLEARANCE && box.x + width + CLEARANCE > b.x
+            && box.y < b.y + b.height + CLEARANCE && box.y + height + CLEARANCE > b.y))
+            return;
+        let clearance = Infinity;
+        for (const s of sets) {
+            const dx = Math.abs(x - s.center.x), dy = Math.abs(y - s.center.y);
+            const distance = includes.has(s.id)
+                ? s.radius - Math.hypot(dx + rx, dy + ry)
+                : Math.hypot(Math.max(0, dx - rx), Math.max(0, dy - ry)) - s.radius;
+            if (distance < CLEARANCE)
+                return;
+            clearance = Math.min(clearance, distance);
+        }
+        const score = clearance - 0.11 * Math.hypot(x - preferred.x, y - preferred.y);
+        if (score > bestScore) {
+            best = box;
+            bestScore = score;
+        }
+    };
+    test(preferred.x, preferred.y);
+    for (let y = top; y <= bottom; y += STEP) {
+        for (let x = left; x <= right; x += STEP)
+            test(x, y);
+    }
+    return best;
+}
+
+const BLACK = [0, 0, 0];
+const WHITE = [255, 255, 255];
+const MIN_PACKET_CONTRAST = 4.5;
+function decode(hex) {
+    const match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(hex.trim());
+    if (!match)
+        return undefined;
+    const value = match[1];
+    const pair = (i) => parseInt(value.length === 3 ? value[i] + value[i] : value.slice(i * 2, i * 2 + 2), 16);
+    return [pair(0), pair(1), pair(2)];
+}
+function encode(color) {
+    return '#' + color.map(c => c.toString(16).padStart(2, '0')).join('');
+}
+function blend(over, under, opacity) {
+    const channel = (i) => Math.round(over[i] * opacity + under[i] * (1 - opacity));
+    return [channel(0), channel(1), channel(2)];
+}
+function luminance([r, g, b]) {
+    const srgb = (c) => { const a = c / 255; return a <= .04045 ? a / 12.92 : ((a + .055) / 1.055) ** 2.4; };
+    return .2126 * srgb(r) + .7152 * srgb(g) + .0722 * srgb(b);
+}
+/** Keep the theme ink when it clears normal-text contrast. Packet fields
+ * have a translucent fill, so compare ink to the composited color. */
+function packetInk(preferred, canvas, panel, opacity = 1, preserveHue = false) {
+    const under = decode(canvas), fg = decode(preferred), over = panel ? decode(panel) : under;
+    // A caller-defined paint with an unknown base cannot be measured here.
+    if (!under || !over || !fg)
+        return preferred;
+    const bg = luminance(blend(over, under, opacity));
+    const ratio = (rgb) => {
+        const l = luminance(rgb);
+        return (Math.max(l, bg) + .05) / (Math.min(l, bg) + .05);
+    };
+    if (ratio(fg) >= MIN_PACKET_CONTRAST)
+        return preferred;
+    const safe = ratio(BLACK) >= ratio(WHITE) ? BLACK : WHITE;
+    if (!preserveHue)
+        return encode(safe);
+    // For a source-requested hue, use the closest tested safe shade rather
+    // than replacing the requested color with unrelated theme ink.
+    let failing = 0, passing = 255;
+    while (passing - failing > 1) {
+        const step = (passing + failing) >> 1;
+        if (ratio(blend(safe, fg, step / 255)) >= MIN_PACKET_CONTRAST)
+            passing = step;
+        else
+            failing = step;
+    }
+    return encode(blend(safe, fg, passing / 255));
+}
+
+const right = (b) => b.x + b.width;
+const bottom = (b) => b.y + b.height;
+const overlaps$2 = (a, b) => a.x < right(b) && b.x < right(a) && a.y < bottom(b) && b.y < bottom(a);
+const contains$1 = (a, b, gap = 0) => a.x + gap <= b.x && a.y + gap <= b.y && right(a) - gap >= right(b) && bottom(a) - gap >= bottom(b);
+const touches = (box, p, gap = 0) => p.x >= box.x - gap && p.x <= right(box) + gap && p.y >= box.y - gap && p.y <= bottom(box) + gap;
+function readRect(el) {
+    return {
+        x: Number(el.getAttribute('x')),
+        y: Number(el.getAttribute('y')),
+        width: Number(el.getAttribute('width')),
+        height: Number(el.getAttribute('height')),
+    };
+}
+// Use the actual routed shaft after labels, arrow ports, and edge lanes settle.
+// An authored group member can belong to an enclosing group as well as its own.
+function expandFlowchartFrameTops(svg, frames, nodes) {
+    if (frames.length > 24 || nodes.size > 160)
+        return;
+    const groups = Array.from(svg.querySelectorAll(':scope > g.edge[data-from][data-to]'));
+    if (groups.length > 160)
+        return;
+    if (new Set(frames.map(f => f.box.id)).size !== frames.length)
+        return;
+    const members = frames.map(f => new Set(f.box.member_ids ?? []));
+    const activeLabels = groups.map(g => g.querySelector(':scope > rect')).map(el => el ? readRect(el) : undefined);
+    const owners = groups.map(g => members.map((m, i) => m.has(g.dataset.from) && m.has(g.dataset.to) ? i : -1).filter(i => i >= 0));
+    if (!owners.some((indices, i) => indices.some(index => {
+        const label = activeLabels[i], frame = frames[index].box.bounds;
+        return label && label.y < frame.y && bottom(label) >= frame.y && label.x < right(frame) && right(label) > frame.x;
+    })))
+        return;
+    const traces = [];
+    for (const [i, g] of groups.entries()) {
+        const path = g.querySelector(':scope > path');
+        if (!path || typeof path.getTotalLength !== 'function')
+            return;
+        const length = path.getTotalLength();
+        if (!Number.isFinite(length) || length > 1200)
+            return;
+        const count = Math.max(1, Math.ceil(length / 3));
+        const points = [];
+        if (path.getAttribute('stroke') !== 'none')
+            for (let step = 0; step <= count; step++) {
+                const { x, y } = path.getPointAtLength(length * step / count);
+                if (!Number.isFinite(x) || !Number.isFinite(y))
+                    return;
+                points.push({ x, y });
+            }
+        traces.push({ group: g, from: g.dataset.from, to: g.dataset.to, points, label: activeLabels[i] });
+    }
+    const viewY = Number(svg.getAttribute('viewBox')?.split(/\s+/)[1]);
+    if (!Number.isFinite(viewY))
+        return;
+    for (const [index, f] of frames.entries()) {
+        const m = members[index], original = readRect(f.rect);
+        if (m.size < 2 || f.box.icon || [...m].some(id => !nodes.has(id)))
+            continue;
+        // Edges addressed to the frame itself have real frame-bound ports. Do not move them.
+        if (traces.some(t => t.from === f.box.id || t.to === f.box.id))
+            continue;
+        const inner = traces.filter(t => m.has(t.from) && m.has(t.to));
+        const crossing = inner.filter(t => t.label && t.label.y < original.y && bottom(t.label) >= original.y
+            && t.label.x >= original.x + 8 && right(t.label) <= right(original) - 8);
+        if (!crossing.length)
+            continue;
+        const highest = Math.min(...crossing.flatMap(t => [t.label.y, ...t.points.map(p => p.y)]));
+        const top = Math.floor(highest - 8);
+        const delta = original.y - top;
+        if (delta < 3 || delta > 32 || top < viewY + 6)
+            continue;
+        const grown = { ...original, y: top, height: original.height + delta };
+        const added = { ...grown, height: delta + 2 };
+        if ([...nodes.values()].some(n => !n.hidden && !m.has(n.id) && overlaps$2(added, n.bounds)))
+            continue;
+        if (frames.some((other, j) => {
+            if (index === j)
+                return false;
+            const b = readRect(other.rect);
+            if (!overlaps$2(added, b))
+                return false;
+            const am = members[j];
+            const parent = am.size > m.size && [...m].every(id => am.has(id)) && contains$1(b, original);
+            return !parent || !contains$1(b, grown, 4);
+        }))
+            continue;
+        const foreign = traces.filter(t => !m.has(t.from) || !m.has(t.to));
+        if (foreign.some(t => (t.label && overlaps$2(added, t.label)) ||
+            (!m.has(t.from) && !m.has(t.to) && t.points.some(p => touches(added, p, 2)))))
+            continue;
+        const title = f.title;
+        if (title) {
+            const textX = Number(title.getAttribute('x'));
+            const textY = Number(title.getAttribute('y')) - delta;
+            const heading = { x: textX - 2, y: textY - 14, width: f.titleWidth ?? 0, height: 20 };
+            if (!contains$1(grown, heading) ||
+                traces.some(t => (t.label && overlaps$2(heading, t.label)) || t.points.some(p => touches(heading, p, 2))))
+                continue;
+            title.setAttribute('y', String(textY));
+        }
+        f.rect.setAttribute('y', String(top));
+        f.rect.setAttribute('height', String(grown.height));
+    }
+    insetFixedFrameCaptions(svg, frames, members, nodes, traces);
+}
+function paintClearance(box, gap) {
+    return { x: box.x - gap, y: box.y - gap, width: box.width + 2 * gap, height: box.height + 2 * gap };
+}
+// Both sides remain on one continuous span of the same shaft. Do not turn
+// the caption into a floating annotation or move it onto another relation.
+function crossesInlineCaption(points, box) {
+    let first = Infinity, last = -Infinity;
+    for (const point of points) {
+        if (point.y < box.y + 1.5 || point.y > bottom(box) - 1.5) {
+            first = Infinity;
+            last = -Infinity;
+            continue;
+        }
+        first = Math.min(first, point.x);
+        last = Math.max(last, point.x);
+        if (first <= box.x + 2 && last >= right(box) - 2)
+            return true;
+    }
+    return false;
+}
+function markerBounds(traces) {
+    const boxes = [];
+    for (const trace of traces) {
+        for (const mark of Array.from(trace.group.querySelectorAll(':scope > polygon, :scope > polyline, :scope > line, :scope > circle, :scope > g'))) {
+            if (typeof mark.getBBox !== 'function')
+                return null;
+            try {
+                const b = mark.getBBox();
+                if (![b.x, b.y, b.width, b.height].every(Number.isFinite))
+                    return null;
+                boxes.push(b);
+            }
+            catch {
+                return null;
+            }
+        }
+    }
+    return boxes;
+}
+function headingBounds(frame) {
+    const title = frame.title;
+    if (!title)
+        return null;
+    return {
+        x: Number(title.getAttribute('x')) - 2, y: Number(title.getAttribute('y')) - 14,
+        width: frame.titleWidth ?? 0, height: 20,
+    };
+}
+function insetFixedFrameCaptions(svg, frames, members, nodes, traces) {
+    const namedEndpoints = new Set(traces.flatMap(t => [t.from, t.to]));
+    const fixed = frames.map((f, i) => ({ f, members: members[i], bounds: readRect(f.rect) }))
+        .filter(x => !x.f.box.icon && namedEndpoints.has(x.f.box.id) && [...x.members].every(id => nodes.has(id)));
+    if (!fixed.length)
+        return;
+    const boxes = frames.map(f => readRect(f.rect));
+    const headings = frames.flatMap(f => [headingBounds(f), f.box.icon?.bounds])
+        .filter((b) => b != null);
+    const vertices = [...nodes.values()].filter(n => !n.hidden).map(n => n.bounds);
+    const [x, y, width, height] = (svg.getAttribute('viewBox') ?? '').trim().split(/\s+/).map(Number);
+    if (![x, y, width, height].every(Number.isFinite))
+        return;
+    const view = { x: x, y: y, width: width, height: height };
+    let decorations;
+    for (const trace of traces) {
+        const current = trace.label;
+        if (!current)
+            continue;
+        const owners = fixed.filter(o => o.members.has(trace.from) && o.members.has(trace.to)
+            && current.y < o.bounds.y && bottom(current) >= o.bounds.y)
+            .sort((a, b) => a.bounds.width * a.bounds.height - b.bounds.width * b.bounds.height);
+        for (const owner of owners) {
+            const y = owner.bounds.y + 4;
+            const dy = y - current.y;
+            if (dy > Math.min(8, current.height * .4))
+                continue;
+            const next = { ...current, y };
+            if (!contains$1(owner.bounds, next, 4) || !contains$1(view, next, 4) || !crossesInlineCaption(trace.points, next))
+                continue;
+            const probe = paintClearance(next, 2);
+            if (headings.some(b => overlaps$2(probe, b)) || vertices.some(b => overlaps$2(probe, b))
+                || boxes.some(b => overlaps$2(probe, b) && !contains$1(b, next, 2))
+                || traces.some(t => t !== trace && ((t.label && overlaps$2(probe, t.label))
+                    || t.points.some(p => touches(probe, p)))))
+                continue;
+            decorations ??= markerBounds(traces);
+            if (!decorations || decorations.some(b => overlaps$2(probe, b)))
+                continue;
+            const backing = trace.group.querySelector(':scope > rect');
+            const text = trace.group.querySelector(':scope > text');
+            if (!backing || !text?.hasAttribute('y'))
+                continue;
+            const positions = [text, ...Array.from(text.querySelectorAll('tspan[y]'))]
+                .map(e => [e, Number(e.getAttribute('y'))]);
+            if (positions.some(([, y]) => !Number.isFinite(y)))
+                continue;
+            backing.setAttribute('y', String(y));
+            for (const [part, y] of positions)
+                part.setAttribute('y', String(y + dy));
+            trace.label = next;
+            break;
+        }
+    }
+}
+
+const NS$2 = 'http://www.w3.org/2000/svg';
+const DIR_ICON = 'M1.5 12.5V3h4.1L7.3 5H14v7.5z';
+const FILE_ICON = 'M3 1h6l4 4v9H3z M9 1v4h4';
+function element$1(tag, attrs) {
+    const node = document.createElementNS(NS$2, tag);
+    for (const [key, value] of Object.entries(attrs))
+        node.setAttribute(key, String(value));
+    return node;
+}
+function renderDirectoryTree(svg, tree, theme, measure, wrap) {
+    const side = 24, indent = 24;
+    const size = Math.max(14, theme.fontSize), pitch = size + 6;
+    const paintWidth = (text, fontSize, weight) => Math.max(measure(text, fontSize, weight), Array.from(text).length * fontSize * .51) * 1.09;
+    const text = (className, value, x, y, fontSize, weight, italic = false) => {
+        const node = element$1('text', { class: className, x, y, fill: italic ? theme.colors.edgeLabel : theme.colors.nodeText,
+            'font-family': theme.fontFamily, 'font-size': fontSize, 'font-weight': weight,
+            'font-style': italic ? 'italic' : 'normal', 'xml:space': 'preserve' });
+        node.textContent = value;
+        return node;
+    };
+    const group = element$1('g', { class: 'directory-tree' });
+    const branches = element$1('g', { class: 'directory-tree-branches', stroke: theme.colors.edgeStroke,
+        opacity: .62, 'stroke-width': 1.2, 'stroke-linecap': 'round', fill: 'none' });
+    const rows = element$1('g', { class: 'directory-tree-rows' });
+    group.append(branches, rows);
+    let y = side, right = 252;
+    if (tree.title) {
+        const titleWidth = (s) => paintWidth(s, size + 3, 650);
+        for (const line of wrap(tree.title, 490, titleWidth)) {
+            rows.append(text('directory-tree-title', line, side, y + size + 3, size + 3, 650));
+            y += pitch + 2;
+            right = Math.max(right, side + titleWidth(line));
+        }
+        y += 10;
+    }
+    const positions = [];
+    const ends = new Map();
+    for (const [index, row] of tree.rows.entries()) {
+        const parent = row.parent === null ? undefined : positions[row.parent];
+        const depth = parent ? parent.depth + 1 : 0;
+        const x = side + depth * indent;
+        const nameX = x + (row.icon ? 20 : 0);
+        const weight = row.directory ? 650 : 400;
+        const nameWidth = (s) => paintWidth(s, size, weight);
+        const noteSize = Math.max(12, size - 1);
+        const noteWidth = (s) => paintWidth(s, noteSize, 400);
+        const name = wrap(row.label, 342, nameWidth);
+        const note = row.description ? wrap(row.description, 330, noteWidth) : [];
+        const inline = name.length === 1 && note.length === 1
+            && nameWidth(name[0]) + 16 + noteWidth(note[0]) <= 440;
+        const noteX = inline ? nameX + nameWidth(name[0]) + 16 : nameX;
+        const lineCount = name.length + (inline ? 0 : note.length);
+        const rowHeight = 8 + pitch * lineCount;
+        const center = y + 4 + pitch / 2;
+        positions.push({ depth, x, end: y + rowHeight });
+        const rowRight = Math.max(nameX + Math.max(...name.map(nameWidth)), noteX + (note.length ? Math.max(...note.map(noteWidth)) : 0));
+        right = Math.max(right, rowRight);
+        const item = element$1('g', { class: 'directory-tree-row', 'data-row': index, 'data-depth': depth,
+            'data-parent': row.parent ?? '', 'data-directory': String(row.directory) });
+        if (row.highlight) {
+            item.append(element$1('rect', { class: 'directory-tree-highlight', x: x - 3, y: y + 1, width: rowRight - x + 11,
+                height: rowHeight - 2, rx: 5, fill: theme.colors.nodeStroke, 'fill-opacity': .12 }));
+            right = Math.max(right, rowRight + 8);
+        }
+        if (row.icon) {
+            item.append(element$1('path', { class: 'directory-tree-icon', 'data-icon': row.icon,
+                d: row.icon === 'folder' ? DIR_ICON : FILE_ICON, transform: `translate(${x},${center - 7.5})`,
+                stroke: theme.colors.nodeText, 'stroke-width': 1.15, 'stroke-linejoin': 'round', fill: 'none' }));
+        }
+        const baseline = center + size * .33;
+        name.forEach((line, k) => item.append(text('directory-tree-name', line, nameX, baseline + k * pitch, size, weight)));
+        note.forEach((line, k) => item.append(text('directory-tree-description', line, noteX, baseline + (inline ? 0 : (name.length + k) * pitch), noteSize, 400, true)));
+        rows.append(item);
+        if (parent && row.parent !== null) {
+            const trunk = parent.x + 6;
+            branches.append(element$1('path', { class: 'directory-tree-branch', 'data-parent': row.parent, 'data-row': index,
+                d: `M ${trunk} ${center} H ${x - 4}` }));
+            ends.set(row.parent, center);
+        }
+        y += rowHeight;
+    }
+    for (const [index, end] of ends) {
+        const parent = positions[index];
+        const x = parent.x + 6;
+        branches.append(element$1('path', { class: 'directory-tree-trunk', 'data-parent': index,
+            d: `M ${x} ${parent.end - 1} V ${end}` }));
+    }
+    const width = Math.ceil(right + side), height = Math.ceil(y + side);
+    svg.setAttribute('width', String(width));
+    svg.setAttribute('height', String(height));
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.append(group);
+}
+
+const NS$1 = 'http://www.w3.org/2000/svg';
+const LIGHT = ['#394956', '#6744c0', '#15776c', '#b64b40', '#315dba', '#8a5b15', '#9a387c'];
+const DARK = ['#b9c8d6', '#b49aff', '#62d1bd', '#f99587', '#8aafff', '#f0bf70', '#e98dcb'];
+function make(tag, attrs) {
+    const node = document.createElementNS(NS$1, tag);
+    for (const [key, value] of Object.entries(attrs))
+        node.setAttribute(key, String(value));
+    return node;
+}
+function darkBackground(color) {
+    const hex = /^#([0-9a-f]{6})$/i.exec(color)?.[1];
+    if (!hex)
+        return false;
+    const channel = (start) => parseInt(hex.slice(start, start + 2), 16);
+    return .2126 * channel(0) + .7152 * channel(2) + .0722 * channel(4) < 128;
+}
+function renderGitTracks(svg, chart, edges, theme, measure, wrap) {
+    const size = Math.max(13, theme.fontSize), gap = size + 3, padding = 24;
+    const horizontal = chart.orientation === 'LR';
+    const ink = darkBackground(theme.colors.background) ? DARK : LIGHT;
+    const color = (branch) => ink[branch % ink.length];
+    const textWidth = (s) => Math.max(measure(s, size, 550), Array.from(s).length * size * .52) * 1.08;
+    const branchNames = chart.branches.map(s => wrap(s, 126, textWidth));
+    const branchWidth = Math.max(72, ...branchNames.flatMap(lines => lines.map(textWidth)));
+    const active = [...new Set(chart.commits.map(c => c.branch))].sort((a, b) => a - b);
+    const rows = chart.commits.map((c, i) => {
+        const lines = wrap(c.copied ? `pick ${c.copied}` : c.name, horizontal ? 148 : 124, textWidth);
+        const flags = c.mainline ? `parent ${c.mainline}` : c.tag;
+        const annotation = flags ? wrap(flags, horizontal ? 148 : 124, textWidth) : [];
+        return { ...c, lines, annotation, index: i, time: 0, lane: 0 };
+    });
+    const byId = new Map(rows.map(c => [c.id, c]));
+    const widest = Math.max(74, ...rows.flatMap(c => [...c.lines, ...c.annotation].map(textWidth)));
+    const heightLines = Math.max(...rows.map(c => c.lines.length + c.annotation.length), ...branchNames.map(b => b.length), 1);
+    const lanePitch = horizontal ? Math.max(62, heightLines * gap + 36) : Math.max(97, widest + 25, branchWidth + 19);
+    const firstLane = horizontal ? padding + (heightLines + 1) * gap : padding + 27;
+    const levels = new Map(active.map((branch, i) => [branch, firstLane + i * lanePitch]));
+    for (const c of rows)
+        c.lane = levels.get(c.branch);
+    const forkSpread = new Map();
+    for (const e of edges) {
+        const a = byId.get(e.from), b = byId.get(e.to);
+        if (e.geometry_version === 3 && a && b)
+            forkSpread.set(a.id, Math.max(forkSpread.get(a.id) ?? 0, Math.abs(a.lane - b.lane)));
+    }
+    const firstTime = horizontal ? padding + branchWidth + 22 : padding + Math.max(32, ...branchNames.map(n => n.length * gap + 13));
+    let t = firstTime;
+    for (const [i, c] of rows.entries()) {
+        if (i > 0) {
+            const prev = rows[i - 1];
+            const previousWidth = Math.max(...prev.lines.map(textWidth), ...prev.annotation.map(textWidth), 0);
+            const currentWidth = Math.max(...c.lines.map(textWidth), ...c.annotation.map(textWidth), 0);
+            const normal = horizontal ? Math.max(85, 31 + (previousWidth + currentWidth) / 2) : Math.max(68, heightLines * gap + 18);
+            // A deeper fork needs proportionally more time-column run to read as a curve, not a near-vertical elbow.
+            const transition = (forkSpread.get(prev.id) ?? 0) * .50 + 33;
+            t += Math.max(normal, transition);
+        }
+        c.time = t;
+    }
+    const totalTime = Math.ceil(t + padding + (horizontal ? Math.max(35, widest / 2) : 22));
+    const totalLane = Math.ceil((levels.get(active.at(-1)) ?? firstLane) + padding + (horizontal ? 24 : widest + 25));
+    const width = horizontal ? totalTime : totalLane;
+    const height = horizontal ? totalLane : totalTime;
+    const point = (u, v) => horizontal ? { x: u, y: v }
+        : { x: v, y: chart.orientation === 'BT' ? totalTime - u : u };
+    const xy = (u, v) => { const p = point(u, v); return `${p.x} ${p.y}`; };
+    const forkEnd = (from, finish) => Math.min(finish - 3, rows[from.index + 1].time - 19);
+    const title = (words) => {
+        const node = make('title', {});
+        node.textContent = words;
+        return node;
+    };
+    const text = (words, x, y, css, fill, anchor, small = false) => {
+        const node = make('text', { class: css, x, y, fill, 'font-family': theme.fontFamily, 'font-weight': small ? 400 : 550,
+            'font-size': small ? Math.max(11, size - 2) : size, 'text-anchor': anchor });
+        node.textContent = words;
+        return node;
+    };
+    const surface = make('g', { class: 'git-tracks' });
+    const lanes = make('g', { class: 'git-lanes' });
+    const connections = make('g', { class: 'git-connections' });
+    const points = make('g', { class: 'git-commits' });
+    surface.append(lanes, connections, points);
+    for (const branch of active) {
+        const members = rows.filter(c => c.branch === branch);
+        const first = members[0], last = members.at(-1);
+        const entry = edges.find(e => e.to === first.id && e.geometry_version === 3);
+        const parent = entry && byId.get(entry.from), start = parent ? forkEnd(parent, first.time - 6.6) : first.time - 15;
+        const line = make('path', { class: 'git-lane-guide', d: `M ${xy(start, first.lane)} L ${xy(last.time + 15, last.lane)}`,
+            fill: 'none', stroke: color(branch), opacity: .19, 'stroke-width': 1.25 });
+        lanes.append(line);
+        let y = horizontal ? first.lane + size * .32 - (branchNames[branch].length - 1) * gap * .5
+            : chart.orientation === 'BT' ? totalTime - firstTime + 32 : padding;
+        for (const name of branchNames[branch]) {
+            lanes.append(text(name, horizontal ? padding : first.lane, y, 'git-lane-name', color(branch), 'start'));
+            y += gap;
+        }
+    }
+    for (const e of edges) {
+        const from = byId.get(e.from), to = byId.get(e.to);
+        if (!from || !to)
+            continue;
+        const provenance = e.style === 'dotted';
+        const fork = !provenance && e.geometry_version === 3;
+        const crossesLane = from.branch !== to.branch;
+        const role = provenance ? 'provenance' : fork ? 'fork' : crossesLane ? 'merge' : 'history';
+        const edge = make('g', { class: 'edge', 'data-from': from.id, 'data-to': to.id, 'data-git-role': role });
+        if (fork)
+            edge.setAttribute('data-gitgraph-fork', '');
+        if (e.label)
+            edge.append(title(e.label));
+        const arrow = to.kind === 'merge' || provenance;
+        const start = from.time + 7.4;
+        const tip = to.time - (arrow ? 9 : 6.6);
+        const finish = tip - (arrow ? 7 : 0);
+        let d = `M ${xy(start, from.lane)}`;
+        if (crossesLane) {
+            let bendStart = start, bendEnd = finish;
+            if (fork) {
+                // All branches of a commit diverge before the next time slot.
+                // Sharing horizontal tangents avoids cramming multiple angled ports into the dot.
+                bendEnd = forkEnd(from, finish);
+            }
+            else if (!provenance) {
+                // Follow the source branch until just before the merge, then enter the target lane once.
+                bendStart = Math.max(start, finish - 73, (rows[to.index - 1]?.time ?? start) + 12);
+                bendStart = Math.min(bendStart, finish - 20);
+            }
+            const span = bendEnd - bendStart;
+            if (bendStart > start + .01)
+                d += ` L ${xy(bendStart, from.lane)}`;
+            d += ` C ${xy(bendStart + .54 * span, from.lane)} ${xy(bendEnd - .54 * span, to.lane)} ${xy(bendEnd, to.lane)}`;
+            if (finish > bendEnd + .01)
+                d += ` L ${xy(finish, to.lane)}`;
+        }
+        else
+            d += ` L ${xy(finish, to.lane)}`;
+        const stroke = color(fork ? to.branch : from.branch);
+        const path = make('path', { d, stroke, fill: 'none', 'stroke-width': provenance ? 1.5 : 2.25, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
+        if (provenance)
+            path.setAttribute('stroke-dasharray', '4.5 4.5');
+        edge.append(path);
+        if (arrow) {
+            const corners = [point(tip, to.lane), point(finish, to.lane - 3.2), point(finish, to.lane + 3.2)];
+            edge.append(make('polygon', { class: 'git-arrow', points: corners.map(p => `${p.x},${p.y}`).join(' '),
+                fill: color(to.branch), 'data-git-tip': `${corners[0].x},${corners[0].y}` }));
+        }
+        connections.append(edge);
+    }
+    for (const c of rows) {
+        const p = point(c.time, c.lane), shade = color(c.branch);
+        const node = make('g', { class: 'node git-commit', id: `node-${c.id}`, 'data-git-kind': c.kind, 'data-git-lane': c.branch });
+        node.append(title([c.name, chart.branches[c.branch], ...(c.tag ? [c.tag] : [])].join('\n')));
+        if (c.reverse)
+            node.setAttribute('data-git-marker', 'reverse');
+        const cross = c.reverse ? [1, -1].map(side => make('line', { class: 'git-reverse-mark',
+            x1: p.x - 2.6, y1: p.y - side * 2.6, x2: p.x + 2.6, y2: p.y + side * 2.6,
+            stroke: theme.colors.background, 'stroke-width': 1.35, 'stroke-linecap': 'round' })) : [];
+        const circles = c.reverse
+            ? [make('circle', { cx: p.x, cy: p.y, r: c.kind === 'merge' ? 8 : 5.8, fill: shade }), ...cross]
+            : c.kind === 'merge'
+                ? [make('circle', { cx: p.x, cy: p.y, r: 8, fill: theme.colors.background, stroke: shade, 'stroke-width': 2 }),
+                    make('circle', { cx: p.x, cy: p.y, r: 3.2, fill: shade })]
+                : c.kind === 'cherry'
+                    ? [make('polygon', { class: 'git-cherry-mark', points: `${p.x},${p.y - 7.2} ${p.x + 7.2},${p.y} ${p.x},${p.y + 7.2} ${p.x - 7.2},${p.y}`,
+                            fill: theme.colors.background, stroke: shade, 'stroke-width': 2 })]
+                    : [make('circle', { cx: p.x, cy: p.y, r: 5.8, fill: c.kind === 'highlight' ? '#cf8317' : shade })];
+        node.append(...circles);
+        const words = [...c.lines, ...c.annotation];
+        const x = horizontal ? p.x : p.x + 13;
+        let y = horizontal ? p.y - 13 - (words.length - 1) * gap : p.y + size * .32 - (words.length - 1) * gap * .5;
+        for (const [i, value] of words.entries()) {
+            const detail = i >= c.lines.length;
+            node.append(text(value, x, y, detail ? 'git-commit-detail' : 'git-commit-label', detail ? theme.colors.edgeLabel : theme.colors.nodeText, horizontal ? 'middle' : 'start', detail));
+            y += gap;
+        }
+        points.append(node);
+    }
+    svg.setAttribute('width', String(width));
+    svg.setAttribute('height', String(height));
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.append(surface);
+}
+
+const NS = 'http://www.w3.org/2000/svg';
+function element(tag, attrs, text) {
+    const node = document.createElementNS(NS, tag);
+    for (const [key, value] of Object.entries(attrs))
+        node.setAttribute(key, String(value));
+    if (text !== undefined)
+        node.textContent = text;
+    return node;
+}
+function rail(from, to, stroke, cls = 'railroad-rail') {
+    return element('line', { class: cls, x1: from.x, y1: from.y, x2: to.x, y2: to.y, stroke,
+        'stroke-width': 1.5, 'stroke-linecap': 'round' });
+}
+function boxAttrs(bounds) {
+    return { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+}
+const ROUTE_LABEL = { bypass: 'Skip optional item', repeat: 'Return to repeat item' };
+function variation(route, index, stroke) {
+    const { start, finish, rail_y: y } = route;
+    const dir = Math.sign(finish.x - start.x);
+    const middle = (start.x + finish.x) / 2;
+    const g = element('g', { class: 'railroad-variation', 'data-railroad-atom': index });
+    g.appendChild(element('title', {}, ROUTE_LABEL[route.kind]));
+    g.appendChild(element('path', {
+        'data-railroad-route': route.kind,
+        d: `M ${start.x} ${start.y} C ${start.x + dir * 12} ${start.y} ${start.x + dir * 8} ${y} ${start.x + dir * 22} ${y} L ${finish.x - dir * 22} ${y} C ${finish.x - dir * 8} ${y} ${finish.x - dir * 12} ${finish.y} ${finish.x} ${finish.y}`,
+        fill: 'none', stroke, 'stroke-width': 1.5,
+    }));
+    const tail = middle - dir * 4;
+    g.appendChild(element('path', { class: 'railroad-route-arrow',
+        d: `M ${tail} ${y - 3.25} L ${middle} ${y} L ${tail} ${y + 3.25}`,
+        fill: 'none', stroke, 'stroke-width': 1.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+    return g;
+}
+function renderTracks(parent, alternatives, theme) {
+    const font = theme.fontFamily;
+    for (const [index, branch] of alternatives.entries()) {
+        const lane = element('g', { class: 'railroad-alternative', 'data-railroad-alternative': index + 1 });
+        for (const [a, b] of branch.rails)
+            lane.appendChild(rail(a, b, theme.colors.edgeStroke));
+        for (const [atomIndex, token] of branch.tokens.entries()) {
+            for (const route of token.routes ?? [])
+                lane.appendChild(variation(route, atomIndex, theme.colors.edgeStroke));
+            if (token.group) {
+                const { entry, exit, split_x: split, join_x: join, alternatives: nested } = token.group;
+                const group = element('g', { class: 'railroad-group', 'data-railroad-kind': 'group' });
+                if (token.quantifier)
+                    group.setAttribute('data-railroad-quantifier', token.quantifier);
+                group.appendChild(element('title', {}, token.quantifier
+                    ? 'Group (' + token.quantifier.replaceAll('_', ' ') + ')' : 'Group'));
+                group.appendChild(rail(entry, { x: split, y: entry.y }, theme.colors.edgeStroke, 'railroad-group-entry'));
+                group.appendChild(rail({ x: join, y: exit.y }, exit, theme.colors.edgeStroke, 'railroad-group-exit'));
+                const last = nested.at(-1);
+                if (last && nested.length > 1) {
+                    group.appendChild(rail({ x: split, y: entry.y }, { x: split, y: last.y }, theme.colors.edgeStroke, 'railroad-group-fork'));
+                    group.appendChild(rail({ x: join, y: exit.y }, { x: join, y: last.y }, theme.colors.edgeStroke, 'railroad-group-join'));
+                }
+                renderTracks(group, nested, theme);
+                lane.appendChild(group);
+                continue;
+            }
+            const terminal = token.kind === 'terminal';
+            const item = element('g', { class: 'railroad-token railroad-' + token.kind,
+                'data-railroad-kind': token.kind, 'data-railroad-value': token.value });
+            const label = terminal ? 'Terminal: ' + JSON.stringify(token.value) : 'Rule reference: ' + token.value;
+            if (token.quantifier)
+                item.setAttribute('data-railroad-quantifier', token.quantifier);
+            item.appendChild(element('title', {}, token.quantifier ? label + ' (' + token.quantifier.replaceAll('_', ' ') + ')' : label));
+            const b = token.bounds;
+            item.appendChild(element('rect', { ...boxAttrs(b), rx: terminal ? b.height / 2 : 4,
+                stroke: theme.colors.nodeStroke, 'stroke-width': 1.25, fill: terminal ? theme.colors.nodeFill : theme.colors.subgraphFill }));
+            const caption = element('text', { x: b.x + b.width / 2, y: b.y + b.height / 2 + 4.4,
+                fill: theme.colors.nodeText, 'text-anchor': 'middle', 'font-family': font, 'font-size': 13, 'font-weight': terminal ? 500 : 650 }, token.caption);
+            caption.setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:space', 'preserve');
+            item.appendChild(caption);
+            lane.appendChild(item);
+        }
+        parent.appendChild(lane);
+    }
+}
+function renderRailroad(svg, chart, theme) {
+    const map = element('g', { class: 'railroad', 'data-railroad-notation': 'ebnf' });
+    const font = theme.fontFamily;
+    map.appendChild(element('title', {}, chart.title || 'Railroad grammar'));
+    if (chart.title) {
+        map.appendChild(element('text', { class: 'railroad-title', x: chart.title_at.x, y: chart.title_at.y,
+            fill: theme.colors.nodeText, 'font-family': font, 'font-size': 19, 'font-weight': 700 }, chart.title));
+    }
+    for (const rule of chart.rules) {
+        const group = element('g', { class: 'railroad-rule', 'data-railroad-rule': rule.name });
+        group.appendChild(element('title', {}, 'Rule: ' + rule.name));
+        group.appendChild(element('text', { class: 'railroad-rule-name', x: rule.heading.x, y: rule.heading.y,
+            fill: theme.colors.nodeText, 'font-family': font, 'font-size': 14, 'font-weight': 700 }, rule.name));
+        group.appendChild(rail(rule.start, { x: rule.split_x, y: rule.start.y }, theme.colors.edgeStroke, 'railroad-entry-connector'));
+        group.appendChild(rail({ x: rule.join_x, y: rule.finish.y }, rule.finish, theme.colors.edgeStroke, 'railroad-exit-connector'));
+        const last = rule.alternatives.at(-1);
+        if (last && rule.alternatives.length > 1) {
+            group.appendChild(rail({ x: rule.split_x, y: rule.start.y }, { x: rule.split_x, y: last.y }, theme.colors.edgeStroke, 'railroad-fork'));
+            group.appendChild(rail({ x: rule.join_x, y: rule.finish.y }, { x: rule.join_x, y: last.y }, theme.colors.edgeStroke, 'railroad-join'));
+        }
+        renderTracks(group, rule.alternatives, theme);
+        group.appendChild(element('circle', { class: 'railroad-start', cx: rule.start.x, cy: rule.start.y,
+            r: 4.25, fill: theme.colors.edgeStroke }));
+        for (const offset of [0, 4]) {
+            const x = rule.finish.x + offset, y = rule.finish.y;
+            group.appendChild(rail({ x, y: y - 5 }, { x, y: y + 5 }, theme.colors.edgeStroke, 'railroad-finish'));
+        }
+        map.appendChild(group);
+    }
+    svg.appendChild(map);
+}
+
+/** Keep the same ports; only shorten the two heads on a positive, usable short span. */
+function compactWardleyDualArrows(ports, centers) {
+    const cx = centers.to.x - centers.from.x, cy = centers.to.y - centers.from.y;
+    const distance = Math.hypot(cx, cy);
+    if (!distance)
+        return false;
+    const dx = ports.to.x - ports.from.x, dy = ports.to.y - ports.from.y;
+    const span = (cx * dx + cy * dy) / distance;
+    return span >= 14 && span < 24;
+}
+function overlaps$1(a, b) {
+    return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+}
+function wardleySegmentIntersects({ from, to }, rect) {
+    let begin = 0, end = 1;
+    const dx = to.x - from.x, dy = to.y - from.y;
+    const planes = [[-dx, from.x - rect.x], [dx, rect.x + rect.width - from.x],
+        [-dy, from.y - rect.y], [dy, rect.y + rect.height - from.y]];
+    for (const [p, q] of planes) {
+        if (p === 0) {
+            if (q < 0)
+                return false;
+        }
+        else if (p < 0)
+            begin = Math.max(begin, q / p);
+        else
+            end = Math.min(end, q / p);
+        if (begin > end)
+            return false;
+    }
+    return true;
+}
+function placeWardleyLinkLabel(segment, size, plot, obstacles, otherLinks) {
+    const { from, to } = segment, { width, height } = size;
+    const dx = to.x - from.x, dy = to.y - from.y, length = Math.hypot(dx, dy);
+    if (length < 10)
+        return undefined;
+    let nx = -dy / length, ny = dx / length;
+    if (ny > 0 || (ny === 0 && nx < 0)) {
+        nx = -nx;
+        ny = -ny;
+    }
+    const clearance = Math.abs(nx) * width / 2 + Math.abs(ny) * height / 2 + 5;
+    for (const extra of [0, 10, 20])
+        for (const fraction of [.5, .37, .63, .25, .75])
+            for (const side of [1, -1]) {
+                const origin = { x: from.x + fraction * dx, y: from.y + fraction * dy };
+                const distance = (clearance + extra) * side;
+                const center = { x: origin.x + nx * distance, y: origin.y + ny * distance };
+                const bounds = { x: center.x - width / 2, y: center.y - height / 2, width, height };
+                if (bounds.x < plot.x + 5 || bounds.y < plot.y + 5 || bounds.x + width > plot.x + plot.width - 5
+                    || bounds.y + height > plot.y + plot.height - 5)
+                    continue;
+                const margin = { x: bounds.x - 3, y: bounds.y - 3, width: width + 6, height: height + 6 };
+                if (obstacles.some(box => overlaps$1(box, margin)) || otherLinks.some(line => wardleySegmentIntersects(line, margin)))
+                    continue;
+                const target = { x: Math.min(bounds.x + width, Math.max(bounds.x, origin.x)),
+                    y: Math.min(bounds.y + height, Math.max(bounds.y, origin.y)) };
+                const leader = Math.hypot(target.x - origin.x, target.y - origin.y) > 13 ? { from: origin, to: target } : undefined;
+                if (leader && (obstacles.some(box => wardleySegmentIntersects(leader, box)) || otherLinks.some(line => wardleySegmentIntersects(leader, lineBounds(line)))))
+                    continue;
+                return { bounds, origin, leader };
+            }
+    return undefined;
+}
+function lineBounds(line) {
+    return { x: Math.min(line.from.x, line.to.x), y: Math.min(line.from.y, line.to.y),
+        width: Math.abs(line.from.x - line.to.x), height: Math.abs(line.from.y - line.to.y) };
+}
+
+function wardleyOffsetCaption(center, offset, width, rowCount, font) {
+    const location = { x: center.x + offset.x, y: center.y + offset.y };
+    const align = offset.x < -8 ? 'end' : offset.x > 8 ? 'start' : 'middle';
+    const x = location.x - (align === 'end' ? width : align === 'middle' ? width / 2 : 0);
+    const stack = (Math.max(1, rowCount) - 1) * font * .6;
+    return { location, align, bounds: { x: x - 6, y: location.y - stack - font - 3,
+            width: width + 12, height: stack * 2 + font * 1.35 + 6 } };
+}
+function wardleyCaptionViewport(width, height, captions) {
+    let left = 0, top = 0, right = width, bottom = height;
+    for (const b of captions) {
+        left = Math.min(left, b.x - 8);
+        top = Math.min(top, b.y - 8);
+        right = Math.max(right, b.x + b.width + 8);
+        bottom = Math.max(bottom, b.y + b.height + 8);
+    }
+    return { x: left, y: top, width: right - left, height: bottom - top };
+}
+function wardleyCaptionIntersects(a, b) {
+    return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
+const moved = (at, x, y) => ({ x: at.x + x, y: at.y + y });
+const inset = (b, pad) => ({ x: b.x - pad, y: b.y - pad, width: b.width + 2 * pad, height: b.height + 2 * pad });
+const contains = (b, a) => a.x >= b.x && a.y >= b.y && a.x + a.width <= b.x + b.width && a.y + a.height <= b.y + b.height;
+const closest = (b, p) => ({ x: Math.max(b.x, Math.min(p.x, b.x + b.width)), y: Math.max(b.y, Math.min(p.y, b.y + b.height)) });
+const around = (p, radius) => ({ x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2 });
+const directions = [[1, -1], [1, 1], [-1, -1], [-1, 1], [0, -1], [0, 1], [1, 0], [-1, 0]];
+function cross(a, b) {
+    const side = (p, q, r) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+    const ap = side(a.from, a.to, b.from), aq = side(a.from, a.to, b.to);
+    const bp = side(b.from, b.to, a.from), bq = side(b.from, b.to, a.to);
+    return ap * aq < 0 && bp * bq < 0;
+}
+/** Authored pins do not move. Give a crowded pin a numbered caption outside the plot. */
+function placeWardleyNotes(notes, plot, obstacles, edges, canvasHeight) {
+    const reserved = [...obstacles];
+    const guides = [...edges];
+    const pins = notes.map(n => around(n.position, 5));
+    let marginY = canvasHeight + 12;
+    return notes.map(({ position, width, height }, index) => {
+        const samePin = pins.some((pin, i) => i !== index && contains(pin, around(position, 0)));
+        const roomy = (box) => !reserved.some(other => wardleyCaptionIntersects(inset(box, 3), other)) &&
+            !pins.some(other => wardleyCaptionIntersects(inset(box, 2), other)) &&
+            !guides.some(edge => wardleySegmentIntersects(edge, inset(box, 3)));
+        if (!samePin && !obstacles.some(o => contains(o, around(position, 0)))) {
+            for (const space of [12, 25, 42])
+                for (const [dx, dy] of directions) {
+                    const corner = moved(position, dx ? (dx < 0 ? -width - space : space) : -width / 2, dy ? (dy < 0 ? -height - space : space) : -height / 2);
+                    const box = { ...corner, width, height };
+                    if (!contains(inset(plot, -5), box) || !roomy(box))
+                        continue;
+                    const guide = { from: position, to: closest(box, position) };
+                    if (reserved.some(o => wardleySegmentIntersects(guide, o)) || guides.some(other => cross(guide, other)))
+                        continue;
+                    reserved.push(box);
+                    guides.push(guide);
+                    return { box, guide };
+                }
+        }
+        const badgeW = Math.max(25, String(index + 1).length * 7 + 17), badgeH = 15;
+        let badge;
+        for (const space of [8, 16, 28, 46, 68, 105]) {
+            for (const [dx, dy] of directions) {
+                const p = moved(position, dx ? (dx < 0 ? -badgeW - space : space) : -badgeW / 2, dy ? (dy < 0 ? -badgeH - space : space) : -badgeH / 2);
+                const box = { ...p, width: badgeW, height: badgeH };
+                if (contains(inset(plot, -2), box) && roomy(box)) {
+                    badge = box;
+                    break;
+                }
+            }
+            if (badge)
+                break;
+        }
+        // If even a tiny badge cannot fit, keep label and exact coordinates in the
+        // margin rather than covering unrelated data. The pin remains in the plot.
+        if (badge)
+            reserved.push(badge);
+        const box = { x: plot.x, y: marginY, width: width + badgeW + 2, height };
+        marginY += height + 9;
+        return { box, badge };
+    });
+}
+
 const distance = (a, b) => Math.hypot(b.x - a.x, b.y - a.y);
 const angle = (a, b) => Math.atan2(b.y - a.y, b.x - a.x);
 const mix = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
@@ -843,7 +2377,7 @@ function paintedBounds(n) {
         return box(n.center, { width: side, height: side });
     }
     if (n.shape === 'Bar')
-        return box(n.center, { width: b.width, height: 10 });
+        return b.width < b.height ? box(n.center, { width: b.width, height: b.height }) : box(n.center, { width: b.width, height: 10 });
     return b;
 }
 function strokeWidth(e) {
@@ -953,14 +2487,20 @@ class EdgeLanes {
     nodes;
     theme;
     family;
+    usecaseSystems;
+    blockContainers;
     tracks = [];
+    systemShafts = [];
+    systemRepairs = new Map();
     obstacles;
     frames = new Map();
     active;
-    constructor(nodes, theme, titles, count, family = '') {
+    constructor(nodes, theme, titles, count, family = '', usecaseSystems = [], blockContainers = []) {
         this.nodes = nodes;
         this.theme = theme;
         this.family = family;
+        this.usecaseSystems = usecaseSystems;
+        this.blockContainers = blockContainers;
         for (const n of nodes.values())
             if (!n.hidden)
                 this.frames.set(n.id, paintedBounds(n));
@@ -971,9 +2511,23 @@ class EdgeLanes {
     }
     reserve(edge, path) {
         if (this.active)
-            this.tracks.push({ edge, points: trace(path.path) });
+            this.tracks.push({ edge, points: trace(path.path), arrowTip: this.trackedPort(edge, path), startPort: this.trackedStartPort(edge, path) });
+    }
+    trackedPort(edge, path) {
+        return edge.style === 'arrow' || this.family === 'requirement' ? path.arrowTip : undefined;
+    }
+    trackedStartPort(edge, path) {
+        return this.family === 'requirement' && edge.start_marker ? path.pathStart : undefined;
     }
     fit(svg) {
+        // Check repair candidates only once the unrelated baseline tracks exist.
+        for (const shaft of this.systemShafts) {
+            const fix = this.avoidSystemCrossing(shaft);
+            if (!fix)
+                continue;
+            shaft.paint(fix.path);
+            this.systemRepairs.set(shaft.track, fix.points);
+        }
         const w = Number(svg.getAttribute('width')), h = Number(svg.getAttribute('height'));
         let x = 0, y = 0, right = w, bottom = h;
         const pad = 8 + this.theme.arrowSize / 2;
@@ -983,6 +2537,8 @@ class EdgeLanes {
             right = Math.max(right, Math.ceil(p.x + pad));
             bottom = Math.max(bottom, Math.ceil(p.y + pad));
         }
+        for (const repair of this.systemRepairs.values())
+            repair.forEach(extend);
         for (const track of this.tracks) {
             track.points.forEach(extend);
             if (track.label) {
@@ -1020,26 +2576,136 @@ class EdgeLanes {
         }
         return candidates.sort((a, b) => a.cost - b.cost).find(c => fits(c.r))?.r;
     }
+    // Usecase system boxes own their declared members. An edge may cross
+    // either endpoint's frame, but that exception does not extend to other
+    // systems. Repair only an actual crossing of the already drawn shaft.
+    avoidSystemCrossing({ track, path, source, target }) {
+        const points = track.points;
+        if (path.startAngle === undefined || !this.usecaseSystems.length
+            || this.obstacles.length > 96 || this.usecaseSystems.length > 32)
+            return;
+        const encloses = (a, b) => a.x <= b.x && a.y <= b.y
+            && a.x + a.width >= b.x + b.width && a.y + a.height >= b.y + b.height;
+        const unrelated = this.usecaseSystems.filter(b => !encloses(b, source) && !encloses(b, target));
+        if (!unrelated.some(b => intersects(points, b, -0.75)))
+            return;
+        const start = points[0], end = points.at(-1);
+        const extend = (p, tangent, length) => ({
+            x: p.x + Math.cos(tangent) * length, y: p.y + Math.sin(tangent) * length,
+        });
+        // When the routed shaft changes, the original arrow markers and their
+        // angles still belong to precisely the same ports.
+        const a = extend(start, path.startAngle, 12), z = extend(end, path.arrowAngle, -12);
+        const railObstacles = [...this.obstacles, ...unrelated];
+        const otherTracks = this.tracks.filter(t => t !== track);
+        const clear = (route) => !railObstacles.some(b => intersects(route, b, b === source || b === target ? -0.75 : 7))
+            && !otherTracks.some(t => t.label && intersects(route, t.label, 5));
+        const sharesShaft = (route) => {
+            for (let i = 1; i < route.length; i++) {
+                const p = route[i - 1], q = route[i];
+                const along = Math.abs(p.x - q.x) >= Math.abs(p.y - q.y) ? 'x' : 'y';
+                const across = along === 'x' ? 'y' : 'x';
+                if (Math.abs(p[across] - q[across]) > 1)
+                    continue;
+                const lo = Math.min(p[along], q[along]), hi = Math.max(p[along], q[along]);
+                for (const other of otherTracks) {
+                    const trace = this.systemRepairs.get(other) ?? other.points;
+                    let overlap = 0;
+                    for (let j = 1; j < trace.length; j++) {
+                        const a = trace[j - 1], b = trace[j];
+                        if (Math.abs(a[across] - b[across]) > 1
+                            || Math.abs(a[across] - p[across]) >= 4 || Math.abs(b[across] - p[across]) >= 4)
+                            continue;
+                        overlap += Math.max(0, Math.min(hi, Math.max(a[along], b[along])) - Math.max(lo, Math.min(a[along], b[along])));
+                        if (overlap >= 7)
+                            return true;
+                    }
+                }
+            }
+            return false;
+        };
+        if (!clear([start, a]) || !clear([z, end]))
+            return;
+        const rails = (axis) => {
+            const width = axis === 'x' ? 'width' : 'height';
+            const near = (n) => Math.abs(n - a[axis]) + Math.abs(n - z[axis]);
+            return [...new Set([a[axis], z[axis], ...railObstacles.flatMap(b => [
+                        b[axis] - 10, b[axis] + b[width] + 10,
+                    ])])].sort((u, v) => near(u) - near(v) || u - v).slice(0, 18);
+        };
+        let best;
+        const consider = (interior) => {
+            const route = [start, a, ...interior, z, end].filter((p, i, list) => !i || distance(p, list[i - 1]) > 1e-6);
+            const cost = route.reduce((total, p, i) => total + (i ? distance(route[i - 1], p) + 9 : 0), 0);
+            if ((best && cost >= best.cost) || !clear(route) || sharesShaft(route))
+                return;
+            best = { points: route, cost };
+        };
+        for (const x of rails('x'))
+            for (const y of rails('y')) {
+                consider([{ x, y: a.y }, { x, y }, { x: z.x, y }]);
+                consider([{ x: a.x, y }, { x, y }, { x, y: z.y }]);
+            }
+        if (!best)
+            return;
+        const xy = (p) => p.x + ' ' + p.y;
+        const route = best.points;
+        let drawing = 'M ' + xy(route[0]);
+        for (let i = 1; i < route.length; i++) {
+            const [p, next] = [route[i], route[i + 1]];
+            if (this.theme.curveStyle === 'bezier' && next) {
+                const prev = route[i - 1];
+                const incoming = distance(p, prev), outgoing = distance(p, next);
+                // The fillet stays within four units of its corner, inside the
+                // seven-unit obstacle clearance proven for the underlying route.
+                const r = Math.min(4, incoming / 3, outgoing / 3);
+                drawing += ' L ' + xy(mix(p, prev, r / incoming)) + ' Q ' + xy(p) + ' ' + xy(mix(p, next, r / outgoing));
+            }
+            else
+                drawing += ' L ' + xy(p);
+        }
+        return { path: drawing, points: route };
+    }
     route(edge, base, size) {
-        const source = this.frames.get(edge.from), target = this.frames.get(edge.to);
+        const from = this.nodes.get(edge.from), to = this.nodes.get(edge.to);
+        const hiddenFrom = (this.family === 'flowchart' || this.family === 'state') && from?.hidden ? paintedBounds(from) : undefined;
+        const hiddenTo = (this.family === 'flowchart' || this.family === 'state') && to?.hidden ? paintedBounds(to) : undefined;
+        const compoundEndpoint = !!(hiddenFrom || hiddenTo);
+        const source = this.frames.get(edge.from) ?? hiddenFrom;
+        const target = this.frames.get(edge.to) ?? hiddenTo;
         const preferred = edge.label_anchor ?? edge.label_position;
         if (!source || !target || edge.source_group || edge.target_group || edge.style === 'invisible'
-            || !edge.geometry_version || (edge.geometry_version === 1 && edge.source_boundary))
+            || !edge.geometry_version || ((edge.geometry_version === 1 || edge.geometry_version === 3) && edge.source_boundary))
             return { path: base };
         let points = trace(base.path);
         if (points.length < 2)
             return { path: base };
         const self = edge.from === edge.to;
         const remember = (path, label) => {
+            const track = { edge, points, label, arrowTip: this.trackedPort(edge, path), startPort: this.trackedStartPort(edge, path) };
             if (this.active)
-                this.tracks.push({ edge, points, label });
-            return { path, label: label && { x: label.x + label.width / 2, y: label.y + label.height / 2 } };
+                this.tracks.push(track);
+            // The current repair only moves undecorated text-free shafts; a
+            // labelled relationship would also need a verified caption position.
+            const checkSystemShaft = this.active && !self && !size && this.family === 'usecase' && this.usecaseSystems.length
+                ? paint => this.systemShafts.push({ track, path, source, target, paint }) : undefined;
+            return { path, label: label && { x: label.x + label.width / 2, y: label.y + label.height / 2 }, checkSystemShaft };
         };
         if (!this.active && !self)
             return { path: base };
         const duplicate = this.tracks.some(t => (t.edge.from === edge.from && t.edge.to === edge.to)
             || (t.edge.from === edge.to && t.edge.to === edge.from));
-        const blocked = (p) => this.obstacles.some(b => intersects(p, b, b === source || b === target ? -0.75 : 4))
+        // A group is an obstacle only for the edge leaving or entering it.
+        // Else its members must remain free to connect through its painted border.
+        const unrelatedContainers = this.blockContainers.length
+            ? this.blockContainers
+                .filter(c => c.id !== edge.from && c.id !== edge.to && !c.members.has(edge.from) && !c.members.has(edge.to))
+                .map(c => c.bounds)
+            : [];
+        const localObstacles = compoundEndpoint || unrelatedContainers.length
+            ? [...this.obstacles, ...[hiddenFrom, hiddenTo].filter((b) => !!b), ...unrelatedContainers]
+            : this.obstacles;
+        const blocked = (p) => localObstacles.some(b => intersects(p, b, b === source || b === target ? -0.75 : 4))
             || this.tracks.some(t => t.label && intersects(p, t.label, 2));
         // Caller-specified geometry may deliberately live outside node space.
         // Don't reinterpret a detached custom route as an ordinary graph edge.
@@ -1047,7 +2713,8 @@ class EdgeLanes {
         if ((edge.source_boundary && outOfFrame(edge.source_boundary, this.nodes.get(edge.from).bounds))
             || (edge.target_boundary && outOfFrame(edge.target_boundary, this.nodes.get(edge.to).bounds)))
             return { path: base };
-        const unrelated = this.obstacles.some(b => b !== source && b !== target && intersects(points, b, 4));
+        const unrelated = this.obstacles.some(b => b !== source && b !== target && intersects(points, b, compoundEndpoint ? -1 : 4))
+            || unrelatedContainers.some(b => intersects(points, b, 4));
         if (!self && !duplicate && !size && !unrelated && edge.waypoints.length === 2
             && this.frames.size === 2)
             return remember(base);
@@ -1058,6 +2725,9 @@ class EdgeLanes {
             && Math.abs(points[0].x - points.at(-1).x) > 1 && Math.abs(points[0].y - points.at(-1).y) > 1
             ? edge.from : undefined;
         const originalLabel = size && this.labelAt(points, size, preferred, shared);
+        if (compoundEndpoint && !unrelated && !duplicate && (!size || originalLabel)) {
+            return remember(base, originalLabel);
+        }
         // Arrow wings can enter the face on acute diagonals even when the
         // shaft clears it. Re-route only a decoration that actually intrudes.
         const markerCutsFrame = (p, direction, rect) => {
@@ -1069,12 +2739,85 @@ class EdgeLanes {
         };
         const cutsTarget = edge.style === 'arrow' && !edge.end_marker
             && markerCutsFrame(base.arrowTip, base.arrowAngle, target);
-        if (!self && !duplicate && !cutsTarget && !blocked(points) && (!size || originalLabel))
+        const spare = this.theme.arrowSize + 4;
+        // A caption identifies one relationship; don't let another arrowhead
+        // disappear behind it when the two relationships share a destination.
+        const splitTarget = this.family === 'requirement' || (this.family === 'block' && size && edge.style === 'arrow');
+        const otherHeads = splitTarget
+            ? this.tracks.flatMap(t => {
+                const pts = [];
+                if (t.edge.to === edge.to && t.arrowTip)
+                    pts.push(t.arrowTip);
+                if (this.family === 'requirement' && t.edge.from === edge.to && t.startPort)
+                    pts.push(t.startPort);
+                return pts;
+            }) : [];
+        const otherStarts = this.family === 'requirement' && edge.start_marker
+            ? this.tracks.flatMap(t => {
+                const pts = [];
+                if (t.edge.to === edge.from && t.arrowTip)
+                    pts.push(t.arrowTip);
+                if (t.edge.from === edge.from && t.startPort)
+                    pts.push(t.startPort);
+                return pts;
+            }) : [];
+        const occupiedTip = (p) => otherHeads.some(t => distance(t, p) < spare - 0.1);
+        const occupiedStart = (p) => otherStarts.some(t => distance(t, p) < spare - 0.1);
+        if (!self && !duplicate && !cutsTarget && !occupiedTip(base.arrowTip) && !(base.pathStart && occupiedStart(base.pathStart)) && !blocked(points) && (!size || originalLabel)) {
             return remember(base, originalLabel);
+        }
         let best;
         const clearance = Math.max(24, this.theme.edgeGap + this.theme.arrowSize + 6);
-        const consider = (route) => {
+        const consider = (route, allowShift = true) => {
             const last = route.length - 1;
+            if (otherStarts.length) {
+                const startPt = route[0], nextPt = route[1];
+                if (occupiedStart(startPt)) {
+                    const shape = this.nodes.get(edge.from)?.shape;
+                    if (allowShift && last >= 2 && (shape === 'Rectangle' || shape === 'RoundedRect')) {
+                        const axis = Math.abs(nextPt.x - startPt.x) < 1e-6 ? 'y' : 'x';
+                        const across = axis === 'x' ? 'y' : 'x';
+                        const breadth = across === 'x' ? 'width' : 'height';
+                        if (Math.abs(route[2][axis] - nextPt[axis]) < 1e-6) {
+                            for (const offset of [-spare, spare, -2 * spare, 2 * spare]) {
+                                const coordinate = startPt[across] + offset;
+                                const rim = this.theme.arrowSize / 2 + this.theme.nodeBorderRadius + 1;
+                                if (coordinate < source[across] + rim || coordinate > source[across] + source[breadth] - rim)
+                                    continue;
+                                consider([{ ...startPt, [across]: coordinate }, { ...nextPt, [across]: coordinate }, ...route.slice(2)], false);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            if (otherHeads.length) {
+                const prev = route[last - 1], tip = route[last];
+                const direction = angle(prev, tip);
+                const edgePort = this.family === 'requirement' ? tip
+                    : computeArrowPlacement(tip, direction, this.theme.arrowSize, this.theme.edgeGap, this.theme.arrowStyle).arrowTip;
+                if (occupiedTip(edgePort)) {
+                    const shape = this.nodes.get(edge.to)?.shape;
+                    // Only shift an axis-aligned port on rectangular faces. The previous
+                    // leg stays on its perpendicular rail; never skew the last leg
+                    // into a sibling or move a port off a curved/pointed node.
+                    if (allowShift && last >= 2 && (shape === 'Rectangle' || shape === 'RoundedRect')) {
+                        const axis = Math.abs(prev.x - tip.x) < 1e-6 ? 'y' : 'x';
+                        const across = axis === 'x' ? 'y' : 'x';
+                        const breadth = across === 'x' ? 'width' : 'height';
+                        if (Math.abs(route[last - 2][axis] - prev[axis]) < 1e-6) {
+                            for (const offset of [-spare, spare, -2 * spare, 2 * spare]) {
+                                const coordinate = tip[across] + offset;
+                                const rim = this.theme.arrowSize / 2 + this.theme.nodeBorderRadius + 1;
+                                if (coordinate < target[across] + rim || coordinate > target[across] + target[breadth] - rim)
+                                    continue;
+                                consider([...route.slice(0, -2), { ...prev, [across]: coordinate }, { ...tip, [across]: coordinate }], false);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
             let cost = 16 * (last - 1);
             for (let i = 1; i <= last; i++) {
                 const d = distance(route[i - 1], route[i]);
@@ -1082,7 +2825,10 @@ class EdgeLanes {
                     return;
                 cost += d;
             }
-            if ((best && cost >= best.cost) || blocked(route))
+            if (blocked(route))
+                return;
+            const labelPenalty = size ? 5000 : 0;
+            if (best && cost >= best.cost)
                 return;
             for (const track of this.tracks) {
                 // Penalize shared shafts, not a single point where edges meet.
@@ -1099,7 +2845,7 @@ class EdgeLanes {
                 return;
             const label = size && this.labelAt(route, size);
             if (size && !label)
-                cost += 5000;
+                cost += labelPenalty;
             if (!best || cost < best.cost)
                 best = { cost, route, label };
         };
@@ -1123,7 +2869,11 @@ class EdgeLanes {
                 }
                 const laneEnd = (sign) => ({ ...z, [dim]: z[dim] + sign * target[length] / 2 });
                 const dst = laneEnd(side);
-                for (const gap of [clearance + 2, clearance + 24, clearance + 48]) {
+                const labelSpan = size ? (dim === 'x' ? size.width : size.height) : 0;
+                const uGaps = [clearance + 2, clearance + 24, clearance + 48];
+                if (labelSpan > 0)
+                    uGaps.push(clearance + labelSpan / 2 + 24, clearance + labelSpan + 36);
+                for (const gap of uGaps) {
                     const lane = side * Math.max(side * port[dim], side * dst[dim]) + side * gap;
                     consider([port, { ...port, [dim]: lane }, { ...dst, [dim]: lane }, dst]);
                 }
@@ -1150,14 +2900,32 @@ class EdgeLanes {
                 const span = dim === 'x' ? 'width' : 'height';
                 const breadth = dim === 'x' ? 'height' : 'width';
                 const rails = new Set();
-                for (const b of this.obstacles) {
+                const labelAcross = size ? (across === 'x' ? size.width : size.height) : 0;
+                let minAcross = Infinity;
+                let maxAcross = -Infinity;
+                for (const b of localObstacles) {
+                    minAcross = Math.min(minAcross, b[across]);
+                    maxAcross = Math.max(maxAcross, b[across] + b[breadth]);
                     rails.add(b[across] - 8);
                     rails.add(b[across] + b[breadth] + 8);
                     rails.add(b[across] - 16);
                     rails.add(b[across] + b[breadth] + 16);
+                    if (labelAcross > 0) {
+                        rails.add(b[across] - labelAcross / 2 - 6);
+                        rails.add(b[across] + b[breadth] + labelAcross / 2 + 6);
+                    }
+                }
+                if (labelAcross > 0 && Number.isFinite(minAcross) && Number.isFinite(maxAcross)) {
+                    rails.add(minAcross - labelAcross / 2 - 12);
+                    rails.add(maxAcross + labelAcross / 2 + 12);
                 }
                 const score = (v) => Math.abs(v - a[across]) + Math.abs(v - z[across]);
-                const ordered = [...rails].sort((u, v) => score(u) - score(v)).slice(0, 30);
+                const outerRails = labelAcross > 0 && Number.isFinite(minAcross) && Number.isFinite(maxAcross)
+                    ? [minAcross - labelAcross / 2 - 12, maxAcross + labelAcross / 2 + 12] : [];
+                const ordered = [...new Set([
+                        ...[...rails].sort((u, v) => score(u) - score(v)).slice(0, 30),
+                        ...outerRails,
+                    ])];
                 for (const side of [-1, 1]) {
                     const start = { ...a, [dim]: a[dim] + side * source[span] / 2 };
                     for (const dest of [-1, 1]) {
@@ -1178,10 +2946,39 @@ class EdgeLanes {
         if (!best)
             return remember(base, originalLabel);
         const { route, label } = best;
+        const resolvedLabel = label ?? (size ? this.fallbackLabelOnRoute(route, size) : undefined);
         const last = route.length - 1;
-        const ends = endpoints(edge, this.theme, route[0], route[last], angle(route[0], route[1]), angle(route[last - 1], route[last]));
+        // Search against the conservative rectangular obstacles, then attach
+        // the chosen straight stubs to the actual polygon contour.
+        const sourcePort = flowOutlinePort(source, this.nodes.get(edge.from)?.shape, route[0]);
+        const targetPort = flowOutlinePort(target, this.nodes.get(edge.to)?.shape, route[last]);
+        const ends = endpoints(edge, this.theme, sourcePort, targetPort, angle(sourcePort, route[1]), angle(route[last - 1], targetPort));
         points = [ends.shaftStart, ...route.slice(1, last), ends.pathEnd];
-        return remember({ ...ends, path: rounded(points, this.theme) }, label);
+        return remember({ ...ends, path: rounded(points, this.theme) }, resolvedLabel);
+    }
+    fallbackLabelOnRoute(route, size) {
+        let best;
+        let total = 0;
+        const lengths = route.map((p, i) => (i ? distance(p, route[i - 1]) : 0));
+        const half = lengths.reduce((a, b) => a + b, 0) / 2;
+        for (let i = 1; i < route.length; i++) {
+            const samples = Math.min(24, Math.max(1, Math.ceil(lengths[i] / 16)));
+            for (let j = 0; j < samples; j++) {
+                const f = (j + 0.5) / samples;
+                const r = box(mix(route[i - 1], route[i], f), size);
+                let overlapArea = 0;
+                for (const obstacle of this.obstacles) {
+                    const ox = Math.max(0, Math.min(r.x + r.width, obstacle.x + obstacle.width) - Math.max(r.x, obstacle.x));
+                    const oy = Math.max(0, Math.min(r.y + r.height, obstacle.y + obstacle.height) - Math.max(r.y, obstacle.y));
+                    overlapArea += ox * oy;
+                }
+                const penalty = overlapArea * 100 + Math.abs(total + f * lengths[i] - half);
+                if (!best || penalty < best.penalty)
+                    best = { r, penalty };
+            }
+            total += lengths[i];
+        }
+        return best?.r;
     }
 }
 
@@ -4585,11 +6382,10 @@ function sameColor(a, b) {
     return a.trim().toLowerCase() === b.trim().toLowerCase();
 }
 /**
- * Black or white, whichever reads on `color`. Used only when a theme gives a
- * tile and its drawing the same color, so the glyph stays visible whatever
- * the theme's text color happens to be.
+ * Black or white for a known hex background. A caller can supply the
+ * equal-contrast luminance cutoff without changing existing icon styling.
  */
-function contrastInk(color) {
+function contrastInk(color, cutoff = 0.5) {
     const match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color.trim());
     if (!match)
         return '#ffffff';
@@ -4600,19 +6396,42 @@ function contrastInk(color) {
         .map(channel => parseInt(channel, 16) / 255);
     const linear = channels.map(channel => (channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4));
     const luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
-    return luminance > 0.5 ? '#000000' : '#ffffff';
+    return luminance > cutoff ? '#000000' : '#ffffff';
+}
+function frameDecoration(shape, { x, y, width, height }) {
+    const right = x + width, bottom = y + height;
+    const vertical = (at) => [{ x: x + at, y }, { x: x + at, y: bottom }];
+    const horizontal = (at) => [{ x, y: y + at }, { x: right, y: y + at }];
+    switch (shape) {
+        case 'LinedProcess': return { lines: [vertical(8)], dx: 4, dy: 0 };
+        case 'DividedProcess': return { lines: [horizontal(height / 6)], dx: 0, dy: height / 12 };
+        case 'WindowPane': return { lines: [vertical(10), horizontal(10)], dx: 5, dy: 5 };
+        case 'TaggedProcess': {
+            const tag = height * .2;
+            return { lines: [[{ x: right - tag, y: bottom }, { x: right, y: bottom - tag }]], dx: -tag / 2, dy: 0 };
+        }
+        default: return undefined;
+    }
 }
 function sameCoordinate(a, b) {
     return Math.abs(a - b) < 1e-6;
 }
 function markerToArrowStyle(marker) {
+    // Legacy layouts must not reserve an invisible circular arrowhead before a crow glyph.
+    if (marker.startsWith('crow_'))
+        return 'open';
     switch (marker) {
         case 'arrow': return 'filled';
+        case 'requirement_arrow':
+        case 'usecase_open': return 'open';
         case 'triangle': return 'triangle';
         case 'circle': return 'circle';
         case 'cross': return 'cross';
         default: return 'circle';
     }
+}
+function isHexColor(value) {
+    return typeof value === 'string' && /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(value);
 }
 const SAFE_COLOR_KEYWORDS = new Set([
     'transparent', 'none', 'currentcolor',
@@ -4694,6 +6513,47 @@ function groupBorderExit(node, boundary) {
     const reach = Math.min(...distances);
     return { x: center.x + dx * reach, y: center.y + dy * reach };
 }
+function wrapGraphemeCaption(value, width, measure) {
+    const segment = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : undefined;
+    const findBreak = (row) => {
+        const space = row.lastIndexOf(' ');
+        if (space > 0)
+            return space + 1;
+        let sep = -1;
+        for (const ch of ['-', '/', '_', '·']) {
+            const idx = row.lastIndexOf(ch);
+            if (idx > sep && idx > 0 && idx < row.length - 1)
+                sep = idx;
+            else if (idx > sep && idx > 0 && idx === row.length - 1)
+                sep = idx;
+        }
+        if (sep > 0)
+            return sep + 1;
+        return 0;
+    };
+    return value.split('\n').flatMap(line => {
+        if (measure(line) <= width)
+            return [line];
+        const rows = [];
+        const parts = segment ? Array.from(segment.segment(line), part => part.segment) : [...line];
+        let row = '';
+        for (const part of parts) {
+            if (row && measure(row + part) > width) {
+                const boundary = findBreak(row);
+                const head = boundary || row.length;
+                rows.push(row.slice(0, head).trimEnd());
+                row = row.slice(head).trimStart();
+            }
+            if (row && measure(row + part) > width) {
+                rows.push(row);
+                row = '';
+            }
+            row += part;
+        }
+        rows.push(row);
+        return rows;
+    });
+}
 class SVGRenderer {
     theme;
     constructor(theme) {
@@ -4721,6 +6581,10 @@ class SVGRenderer {
                 svg.appendChild(desc);
             }
         }
+        if (layout.railroad) {
+            renderRailroad(svg, layout.railroad, this.theme);
+            return svg;
+        }
         if (layout.pie_slices?.length) {
             this.renderPie(svg, layout);
             return svg;
@@ -4747,6 +6611,14 @@ class SVGRenderer {
         }
         if (layout.treemap) {
             this.renderTreemap(svg, layout);
+            return svg;
+        }
+        if (layout.git_graph && layout.git_graph.commits.length) {
+            renderGitTracks(svg, layout.git_graph, layout.edges, this.theme, (text, size, weight) => this.measureText(text, size, weight), wrapGraphemeCaption);
+            return svg;
+        }
+        if (layout.directory_tree) {
+            renderDirectoryTree(svg, layout.directory_tree, this.theme, (text, size, weight) => this.measureText(text, size, weight), wrapGraphemeCaption);
             return svg;
         }
         if (layout.radar) {
@@ -4780,8 +6652,9 @@ class SVGRenderer {
         if (layout.swimlanes)
             this.renderSwimlanes(svg, layout);
         // Non-pie layouts reuse the `pie_title` slot as the generic chart title
-        // (gantt sets it today; its layout reserves the title band). The pie
+        // Gantt and journey reserve a title band in their own layouts. The pie
         // renderer draws its own title inside renderPie.
+        let chartTitleBounds;
         if (!layout.pie_slices?.length && layout.pie_title) {
             const chartTitle = document.createElementNS('http://www.w3.org/2000/svg', 'text');
             chartTitle.classList.add('chart-title');
@@ -4789,13 +6662,30 @@ class SVGRenderer {
             chartTitle.setAttribute('fill', this.theme.colors.nodeText);
             chartTitle.setAttribute('font-family', this.theme.fontFamily);
             chartTitle.setAttribute('font-weight', '700');
-            this.paintLabelLines(chartTitle, layout.pie_title, { x: layout.dimensions.width / 2, y: 26 }, this.theme.fontSize + 2);
+            const titleSize = this.theme.fontSize + 2;
+            const titleLines = layout.pie_title.split('\n');
+            const y = diagramType === 'user-journey'
+                ? 22 + (titleLines.length - 1) * titleSize * .6 : 26;
+            const anchorX = layout.dimensions.width / 2;
+            this.paintLabelLines(chartTitle, layout.pie_title, { x: anchorX, y }, titleSize);
             svg.appendChild(chartTitle);
+            const step = titleSize * 1.2;
+            const titleWidth = Math.max(...titleLines.map(line => Math.max(this.measureText(line, titleSize, 700), line.length * titleSize * 0.62))) + 12;
+            const topY = y - ((titleLines.length - 1) * step) / 2 - titleSize;
+            const titleHeight = (titleLines.length - 1) * step + titleSize + 6;
+            chartTitleBounds = { x: anchorX - titleWidth / 2, y: topY, width: titleWidth, height: titleHeight };
         }
+        if (layout.gantt_timeline) {
+            this.renderGanttTimeline(svg, layout);
+            return svg;
+        }
+        const railFrames = [];
         // Draw subgraph container boxes beneath edges and nodes.
         for (const box of layout.subgraph_boxes ?? []) {
             const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
             rect.classList.add('subgraph-box');
+            if (diagramType === 'usecase')
+                rect.setAttribute('data-usecase-boundary', box.id);
             rect.setAttribute('x', String(box.bounds.x));
             rect.setAttribute('y', String(box.bounds.y));
             rect.setAttribute('width', String(box.bounds.width));
@@ -4804,13 +6694,63 @@ class SVGRenderer {
             rect.setAttribute('fill', this.theme.colors.nodeFill);
             rect.setAttribute('fill-opacity', '0.15');
             rect.setAttribute('stroke', this.theme.colors.edgeStroke);
-            rect.setAttribute('stroke-dasharray', '6,4');
+            if (diagramType !== 'usecase')
+                rect.setAttribute('stroke-dasharray', '6,4');
             rect.setAttribute('stroke-width', '1.5');
             svg.appendChild(rect);
+            const railFrame = diagramType === 'flowchart' ? { box, rect } : undefined;
+            if (railFrame)
+                railFrames.push(railFrame);
             if (box.icon)
                 svg.appendChild(this.createIconTile(box.icon));
             if (box.label) {
                 const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+                if (diagramType === 'c4') {
+                    const authored = box.label.split('\n');
+                    label.setAttribute('data-c4-scope-id', box.id);
+                    label.setAttribute('aria-label', authored.join(' · '));
+                    label.setAttribute('font-family', this.theme.fontFamily);
+                    label.setAttribute('fill', this.theme.colors.nodeText);
+                    const limit = Math.max(0, box.bounds.width - 26);
+                    let shortened = authored.length > 2;
+                    for (const [i, full] of authored.slice(0, 2).entries()) {
+                        const span = document.createElementNS(SVG_NS, 'tspan');
+                        span.setAttribute('x', String(box.bounds.x + 14));
+                        span.setAttribute('y', String(box.bounds.y + (authored.length === 1 ? 20 : 14 + i * 13)));
+                        const preferred = i ? Math.min(this.theme.fontSize, 11) : this.theme.fontSize;
+                        const correction = i ? 1 : 1.08;
+                        const preferredWidth = this.measureText(full, preferred * correction);
+                        const size = preferredWidth > limit ? Math.max(Math.min(preferred, 10), preferred * limit / (preferredWidth + 1)) : preferred;
+                        span.setAttribute('font-size', String(size));
+                        span.setAttribute('font-weight', i ? '400' : '700');
+                        const measure = (text) => this.measureText(text, size * correction);
+                        if (measure(full) <= limit) {
+                            span.textContent = full;
+                        }
+                        else {
+                            shortened = true;
+                            const chars = Array.from(full);
+                            let low = 0, high = chars.length;
+                            while (low + 1 < high) {
+                                const middle = (low + high) >>> 1;
+                                if (measure(chars.slice(0, middle).join('') + '…') <= limit)
+                                    low = middle;
+                                else
+                                    high = middle;
+                            }
+                            span.textContent = low ? chars.slice(0, low).join('') + '…' : '';
+                        }
+                        label.appendChild(span);
+                    }
+                    if (shortened) {
+                        const text = document.createElementNS(SVG_NS, 'title');
+                        text.textContent = authored.join(' · ');
+                        label.appendChild(text);
+                        label.setAttribute('data-c4-heading-shortened', '');
+                    }
+                    svg.appendChild(label);
+                    continue;
+                }
                 label.textContent = box.label;
                 // A title icon is drawn first; the text starts after it.
                 label.setAttribute('x', String(box.icon
@@ -4822,6 +6762,10 @@ class SVGRenderer {
                 label.setAttribute('font-size', String(this.theme.fontSize));
                 label.setAttribute('font-weight', '600');
                 svg.appendChild(label);
+                if (railFrame) {
+                    railFrame.title = label;
+                    railFrame.titleWidth = this.measureText(box.label, this.theme.fontSize) * 1.12 + 4;
+                }
             }
         }
         // Build node index for bounds lookup
@@ -4830,11 +6774,21 @@ class SVGRenderer {
             nodeMap.set(node.id, node);
         }
         // Only reserve the title: members must connect through the border.
-        const titles = (layout.subgraph_boxes ?? []).filter(b => b.label).map(b => ({
-            x: b.bounds.x + 10, y: b.bounds.y + 4,
-            width: this.measureText(b.label, this.theme.fontSize) + (b.icon?.bounds.width ?? 0) + 10, height: 20,
-        }));
-        const lanes = new EdgeLanes(nodeMap, this.theme, titles, layout.edges.length, diagramType);
+        const titles = (layout.subgraph_boxes ?? []).filter(b => b.label).map(b => {
+            const measured = this.measureText(b.label, this.theme.fontSize) + (b.icon?.bounds.width ?? 0) + 10;
+            const c4FullStrip = Math.max(0, b.bounds.width - 18);
+            // A configured scope may span several rows of cards. Its dashed border
+            // is traversable; only the visible heading is an obstacle.
+            const c4Title = Math.max(...b.label.split('\n').slice(0, 2)
+                .map(line => this.measureText(line, this.theme.fontSize) * 1.12)) + 12;
+            return { x: b.bounds.x + 10, y: b.bounds.y + 4,
+                width: diagramType === 'c4' ? Math.min(c4FullStrip, c4Title) : measured,
+                height: diagramType === 'c4' && b.label.includes('\n') ? 27 : 20 };
+        });
+        if (chartTitleBounds)
+            titles.push(chartTitleBounds);
+        const usecaseSystems = diagramType === 'usecase' ? (layout.subgraph_boxes ?? []).map(b => b.bounds) : [];
+        const lanes = new EdgeLanes(nodeMap, this.theme, titles, layout.edges.length, diagramType, usecaseSystems);
         for (const edge of layout.edges) {
             // Ordered subtrees occupy separate rows; use their facing ports,
             // not a vertical tangent that cuts through another sibling.
@@ -4852,14 +6806,183 @@ class SVGRenderer {
             svg.appendChild(group);
         }
         lanes.fit(svg);
+        if (railFrames.length)
+            expandFlowchartFrameTops(svg, railFrames, nodeMap);
+        if (diagramType === 'c4') {
+            const frames = [...nodeMap.values()].filter(n => !n.hidden).map(paintedBounds);
+            this.slideC4RowLabelBases(svg, frames, titles);
+            this.fitC4OffsetLabels(svg, frames);
+        }
+        if (diagramType === 'er')
+            avoidErCaptionMasks(svg, [...nodeMap.values()].filter(n => !n.hidden).map(paintedBounds), this.theme.colors.edgeStroke);
         // Render nodes on top (hidden nodes only exist for edge geometry)
         for (const node of layout.nodes) {
             if (node.hidden)
                 continue;
-            const group = this.renderNode(node, diagramType === 'gantt' && node.shape === 'Diamond');
+            const group = this.renderNode(node, diagramType === 'gantt' && node.shape === 'Diamond', diagramType === 'c4', diagramType === 'requirement', diagramType === 'usecase', diagramType === 'flowchart');
             svg.appendChild(group);
         }
         return svg;
+    }
+    renderGanttTimeline(svg, layout) {
+        const timeline = layout.gantt_timeline;
+        const { plot, ticks } = timeline;
+        const g = document.createElementNS(SVG_NS, 'g');
+        g.classList.add('gantt-timeline');
+        const axis = document.createElementNS(SVG_NS, 'g');
+        axis.classList.add('gantt-axis');
+        const font = Math.min(12, this.theme.fontSize);
+        const line = (x1, y1, x2, y2, opacity) => {
+            const el = document.createElementNS(SVG_NS, 'line');
+            for (const [key, val] of Object.entries({ x1, x2, y1, y2 }))
+                el.setAttribute(key, String(val));
+            el.setAttribute('stroke', this.theme.colors.nodeStroke);
+            el.setAttribute('stroke-opacity', String(opacity));
+            return el;
+        };
+        axis.appendChild(line(plot.x, plot.y, plot.x + plot.width, plot.y, .55));
+        const iso = (date) => {
+            const pad = (v) => String(v).padStart(2, '0');
+            return String(date.getUTCFullYear()).padStart(4, '0') + '-' + pad(date.getUTCMonth() + 1) + '-' + pad(date.getUTCDate());
+        };
+        const padding = (v, p = 2) => String(v).padStart(p, '0');
+        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+        const displayedClockLabels = new Set();
+        for (const { x, day, unix_ms, clock_ms } of ticks) {
+            const format = timeline.axis_format;
+            let caption;
+            let dateKey;
+            if (clock_ms !== undefined) {
+                const tokens = {
+                    H: padding(Math.floor(clock_ms / 3_600_000)),
+                    M: padding(Math.floor(clock_ms / 60_000) % 60),
+                    S: padding(Math.floor(clock_ms / 1000) % 60),
+                    L: padding(clock_ms % 1000, 3),
+                    '%': '%',
+                };
+                const fallback = tokens.H + ':' + tokens.M;
+                caption = /%(?![HMSL%])/.test(format) ? fallback : format.replace(/%([HMSL%])/g, (_, k) => tokens[k]);
+                if (!caption || caption.length > 16)
+                    caption = fallback;
+            }
+            else {
+                const civil = new Date(unix_ms ?? day * 86_400_000);
+                if (!Number.isFinite(civil.valueOf()))
+                    continue;
+                dateKey = iso(civil);
+                const tokens = {
+                    Y: padding(civil.getUTCFullYear(), 4), y: padding(civil.getUTCFullYear() % 100),
+                    m: padding(civil.getUTCMonth() + 1), d: padding(civil.getUTCDate()),
+                    e: String(civil.getUTCDate()).padStart(2, ' '), a: weekdays[civil.getUTCDay()],
+                    b: months[civil.getUTCMonth()], '%': '%',
+                };
+                if (unix_ms !== undefined) {
+                    Object.assign(tokens, {
+                        H: padding(civil.getUTCHours()), M: padding(civil.getUTCMinutes()),
+                        S: padding(civil.getUTCSeconds()), L: padding(civil.getUTCMilliseconds(), 3),
+                        Q: String(unix_ms), s: String(Math.floor(unix_ms / 1000)),
+                    });
+                }
+                const fallback = unix_ms === undefined ? dateKey : civil.toISOString();
+                const unknown = unix_ms === undefined ? /%(?![Yymdeab%])/ : /%(?![YymdeabHMSLQs%])/;
+                const known = unix_ms === undefined ? /%([Yymdeab%])/g : /%([YymdeabHMSLQs%])/g;
+                caption = unknown.test(format) ? fallback : format.replace(known, (_, k) => tokens[k]);
+                if (!caption || caption.length > (unix_ms === undefined ? 12 : 24))
+                    caption = fallback;
+            }
+            axis.appendChild(line(x, plot.y - 4, x, plot.y + plot.height, .22));
+            if (clock_ms !== undefined) {
+                if (displayedClockLabels.has(caption))
+                    continue;
+                displayedClockLabels.add(caption);
+            }
+            const label = document.createElementNS(SVG_NS, 'text');
+            label.classList.add('gantt-tick');
+            if (dateKey !== undefined)
+                label.setAttribute('data-date', dateKey);
+            if (unix_ms !== undefined)
+                label.setAttribute('data-unix-ms', String(unix_ms));
+            if (clock_ms !== undefined)
+                label.setAttribute('data-clock-ms', String(clock_ms));
+            label.setAttribute('text-anchor', 'middle');
+            label.setAttribute('fill', this.theme.colors.nodeText);
+            label.setAttribute('font-family', this.theme.fontFamily);
+            this.paintLabelLines(label, caption, { x, y: plot.y - 14 }, font);
+            axis.appendChild(label);
+        }
+        g.appendChild(axis);
+        for (const marker of timeline.vertical_markers ?? []) {
+            const group = document.createElementNS(SVG_NS, 'g');
+            group.classList.add('gantt-vertical-marker');
+            group.setAttribute('data-marker', marker.id);
+            group.setAttribute(marker.clock ? 'data-clock-ms' : 'data-utc-ms', String(marker.moment_ms));
+            const mark = line(marker.x, plot.y, marker.x, plot.y + plot.height, .82);
+            mark.classList.add('gantt-vertical-line');
+            mark.setAttribute('stroke', isSafeColorValue(marker.color) ? marker.color : this.theme.colors.edgeStroke);
+            mark.setAttribute('stroke-width', '1.5');
+            mark.setAttribute('stroke-dasharray', '5 4');
+            group.appendChild(mark);
+            const clockText = (ms) => {
+                const sec = Math.floor(ms / 1000) % 60, fract = ms % 1000;
+                const time = padding(Math.floor(ms / 3_600_000)) + ':' + padding(Math.floor(ms / 60_000) % 60);
+                return time + (sec || fract ? ':' + padding(sec) : '') + (fract ? '.' + padding(fract, 3) : '');
+            };
+            let time = '';
+            if (marker.clock) {
+                time = clockText(marker.moment_ms);
+            }
+            else {
+                const dayMs = ((marker.moment_ms % 86_400_000) + 86_400_000) % 86_400_000;
+                const date = new Date(marker.moment_ms);
+                time = iso(date) + (dayMs ? ' ' + clockText(dayMs) + 'Z' : '');
+            }
+            const title = document.createElementNS(SVG_NS, 'title');
+            title.textContent = marker.label + ' · ' + time;
+            group.appendChild(title);
+            const text = (className, value, y, size) => {
+                const el = document.createElementNS(SVG_NS, 'text');
+                el.classList.add(className);
+                el.setAttribute('text-anchor', 'middle');
+                el.setAttribute('fill', this.theme.colors.nodeText);
+                el.setAttribute('font-family', this.theme.fontFamily);
+                this.paintLabelLines(el, value, { x: marker.label_x, y }, size);
+                return el;
+            };
+            // Layout reserves the first baseline; the shared painter centers
+            // multiline labels around its anchor.
+            const labelY = marker.label_y + Math.max(0, marker.label_lines.length - 1) * font * .6;
+            group.appendChild(text('gantt-marker-label', marker.label_lines.join('\n'), labelY, font));
+            const stamp = text('gantt-marker-time', time, marker.label_y + marker.label_lines.length * 16, Math.max(9, font - 2));
+            stamp.setAttribute('fill-opacity', '.68');
+            group.appendChild(stamp);
+            g.appendChild(group);
+        }
+        for (const node of layout.nodes) {
+            const row = document.createElementNS(SVG_NS, 'g');
+            row.classList.add('gantt-task');
+            row.setAttribute('data-task', node.id);
+            const title = document.createElementNS(SVG_NS, 'title');
+            title.textContent = node.label;
+            row.appendChild(title);
+            const label = document.createElementNS(SVG_NS, 'text');
+            label.classList.add('gantt-task-label');
+            label.setAttribute('text-anchor', 'start');
+            label.setAttribute('fill', this.theme.colors.nodeText);
+            label.setAttribute('font-family', this.theme.fontFamily);
+            this.paintLabelLines(label, (node.label_lines ?? [node.label]).join('\n'), { x: timeline.label_x, y: node.center.y }, font, 'center');
+            row.appendChild(label);
+            const bar = this.createNodeShape(node);
+            bar.classList.add(node.shape === 'Diamond' ? 'gantt-milestone' : 'gantt-bar');
+            bar.setAttribute('fill', isSafeColorValue(node.style?.fill) ? node.style.fill : this.theme.colors.nodeStroke);
+            if (node.shape === 'RoundedRect') {
+                bar.setAttribute('rx', String(Math.min(4, node.bounds.width / 2)));
+                bar.setAttribute('ry', '4');
+            }
+            row.appendChild(bar);
+            g.appendChild(row);
+        }
+        svg.appendChild(g);
     }
     renderPie(svg, layout) {
         const hasTitle = Boolean(layout.pie_title);
@@ -4955,16 +7078,21 @@ class SVGRenderer {
         // charts swap them: category axis left, value axis bottom.
         axis(chart.plot.x, plotBottom, plotRight, plotBottom);
         axis(chart.plot.x, chart.plot.y, chart.plot.x, plotBottom);
-        const addText = (value, x, y, anchor) => {
+        const addText = (value, x, y, anchor, size = Math.max(10, this.theme.fontSize - 2), weight) => {
             const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
             text.setAttribute('text-anchor', anchor);
             text.setAttribute('fill', this.theme.colors.nodeText);
             text.setAttribute('font-family', this.theme.fontFamily);
-            this.paintLabelLines(text, value, { x, y }, Math.max(10, this.theme.fontSize - 2));
+            if (weight)
+                text.setAttribute('font-weight', weight);
+            this.paintLabelLines(text, value, { x, y }, size);
             group.appendChild(text);
         };
-        if (chart.title)
-            addText(chart.title, chart.plot.x, chart.plot.y - 18, 'start');
+        const named = chart.series.flatMap((series, index) => series.name ? [{ name: series.name, index }] : []);
+        const legendHeight = Math.ceil(named.length / 3) * 26;
+        if (chart.title) {
+            addText(chart.title, chart.plot.x + chart.plot.width / 2, chart.plot.y - 42 - legendHeight, 'middle', this.theme.fontSize + 1, '700');
+        }
         if (horizontal) {
             const slotHeight = chart.plot.height / Math.max(1, chart.x_labels.length);
             chart.x_labels.forEach((label, index) => {
@@ -4995,7 +7123,46 @@ class SVGRenderer {
             if (chart.y_title)
                 addText(chart.y_title, chart.plot.x - 10, chart.plot.y - 15, 'end');
         }
-        chart.series.forEach(series => {
+        const accents = contrastInk(this.theme.colors.background) === '#000000'
+            ? ['#1166a8', '#b74811', '#23774a', '#7554b0', '#b03d6a', '#795d13']
+            : ['#69bbff', '#ffa778', '#72d9a0', '#c6aeff', '#ff8eb6', '#e4cb75'];
+        const namedStroke = new Map(named.map((item, index) => [item.index, accents[index % accents.length]]));
+        if (named.length) {
+            const legend = document.createElementNS(SVG_NS, 'g');
+            legend.classList.add('xychart-series-legend');
+            const slot = chart.plot.width / Math.min(named.length, 3);
+            const size = Math.max(10, this.theme.fontSize - 2);
+            named.forEach(({ name, index }, order) => {
+                const left = chart.plot.x + (order % 3) * slot;
+                const y = chart.plot.y - legendHeight + 13 + Math.floor(order / 3) * 26;
+                const swatch = document.createElementNS(SVG_NS, 'line');
+                for (const [key, val] of Object.entries({ x1: left, y1: y, x2: left + 16, y2: y }))
+                    swatch.setAttribute(key, String(val));
+                swatch.setAttribute('stroke-width', '3');
+                swatch.setAttribute('stroke', namedStroke.get(index));
+                legend.appendChild(swatch);
+                const text = document.createElementNS(SVG_NS, 'text');
+                text.setAttribute('fill', this.theme.colors.nodeText);
+                text.setAttribute('font-family', this.theme.fontFamily);
+                const line = wrapGraphemeCaption(name, Math.max(12, slot - 32), value => this.measureText(value, size))[0] ?? '';
+                const snippet = line !== name ? line.slice(0, -1) + '…' : line;
+                this.paintLabelLines(text, snippet, { x: left + 22, y }, size, 'center');
+                const full = document.createElementNS(SVG_NS, 'title');
+                full.textContent = name;
+                swatch.appendChild(full);
+                legend.appendChild(text);
+            });
+            group.appendChild(legend);
+        }
+        chart.series.forEach((series, seriesIndex) => {
+            const ink = namedStroke.get(seriesIndex);
+            const title = (target) => {
+                if (!series.name)
+                    return;
+                const label = document.createElementNS(SVG_NS, 'title');
+                label.textContent = series.name;
+                target.appendChild(label);
+            };
             if (series.kind === 'bar') {
                 series.bars.forEach(bar => {
                     const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
@@ -5005,9 +7172,12 @@ class SVGRenderer {
                     rect.setAttribute('width', String(bar.width));
                     rect.setAttribute('height', String(bar.height));
                     rect.setAttribute('rx', String(Math.min(4, bar.width / 4)));
-                    rect.setAttribute('fill', this.theme.colors.nodeFill);
-                    rect.setAttribute('stroke', this.theme.colors.nodeStroke);
+                    rect.setAttribute('fill', ink ?? this.theme.colors.nodeFill);
+                    if (ink)
+                        rect.setAttribute('fill-opacity', '.28');
+                    rect.setAttribute('stroke', ink ?? this.theme.colors.nodeStroke);
                     rect.setAttribute('stroke-width', '1.5');
+                    title(rect);
                     group.appendChild(rect);
                 });
             }
@@ -5016,13 +7186,104 @@ class SVGRenderer {
                 line.classList.add('xychart-line');
                 line.setAttribute('points', series.points.map(point => `${point.x},${point.y}`).join(' '));
                 line.setAttribute('fill', 'none');
-                line.setAttribute('stroke', this.theme.colors.edgeStroke);
+                line.setAttribute('stroke', ink ?? this.theme.colors.edgeStroke);
                 line.setAttribute('stroke-width', '2.5');
                 line.setAttribute('stroke-linecap', 'round');
                 line.setAttribute('stroke-linejoin', 'round');
+                title(line);
                 group.appendChild(line);
             }
         });
+        const size = Math.max(10, this.theme.fontSize - 2);
+        const noteBoxes = [];
+        const hasNotes = chart.series.some(series => series.point_labels?.length);
+        const anchors = hasNotes ? chart.series.flatMap(series => series.points ?? []) : [];
+        const bars = hasNotes ? chart.series.flatMap(series => series.bars ?? []) : [];
+        const segments = hasNotes ? chart.series.flatMap(series => (series.points ?? []).slice(1).map((end, index) => [series.points[index], end])) : [];
+        const overlapsBox = (a, b) => a.x < b.x + b.width && a.x + a.width > b.x
+            && a.y < b.y + b.height && a.y + a.height > b.y;
+        const crossesBox = ([a, b], box) => {
+            let start = 0, end = 1;
+            for (const [axis, span] of [['x', 'width'], ['y', 'height']]) {
+                const low = box[axis] - 1, high = box[axis] + box[span] + 1, delta = b[axis] - a[axis];
+                if (Math.abs(delta) < 1e-9) {
+                    if (a[axis] < low || a[axis] > high)
+                        return false;
+                    continue;
+                }
+                const p = (low - a[axis]) / delta, q = (high - a[axis]) / delta;
+                start = Math.max(start, Math.min(p, q));
+                end = Math.min(end, Math.max(p, q));
+                if (start > end)
+                    return false;
+            }
+            return true;
+        };
+        chart.series.forEach((series, seriesIndex) => series.point_labels?.forEach((label, index) => {
+            const point = series.points[index];
+            if (!label || !point)
+                return;
+            const g = document.createElementNS(SVG_NS, 'g');
+            g.classList.add('xychart-point-note');
+            g.dataset.series = String(seriesIndex);
+            g.dataset.point = String(index);
+            const dot = document.createElementNS(SVG_NS, 'circle');
+            for (const [key, val] of Object.entries({ cx: point.x, cy: point.y, r: 3 }))
+                dot.setAttribute(key, String(val));
+            dot.setAttribute('fill', namedStroke.get(seriesIndex) ?? this.theme.colors.edgeStroke);
+            dot.setAttribute('tabindex', '0');
+            dot.setAttribute('aria-label', label);
+            const full = document.createElementNS(SVG_NS, 'title');
+            full.textContent = label;
+            dot.appendChild(full);
+            g.appendChild(dot);
+            const lines = wrapGraphemeCaption(label, 136, value => this.measureText(value, size)).slice(0, 3);
+            if (lines.join(' ') !== label.trim().replace(/\s+/gu, ' ') && lines.length === 3)
+                lines[2] = lines[2].slice(0, -1) + '…';
+            const width = Math.max(...lines.map(text => this.measureText(text, size))) + 12;
+            const height = lines.length * size * 1.2 + 7;
+            const gap = 8, span = width / 2 + gap, depth = height / 2 + gap;
+            const offsets = [[0, -depth], [0, depth], [span, 0], [-span, 0], [span, -depth], [span, depth], [-span, -depth], [-span, depth],
+                [0, -depth - 22], [0, depth + 22], [span, -depth - 22], [-span, -depth - 22]];
+            // A point may be on top of a column in a mixed plot. Search across
+            // that column before giving up its caption to the point tooltip.
+            for (const more of [16, 32, 48, 64])
+                offsets.push([span + more, 0], [-span - more, 0]);
+            for (const [dx, dy] of offsets) {
+                const x = Math.max(chart.plot.x + 3, Math.min(plotRight - width - 3, point.x + dx - width / 2));
+                const y = point.y + dy - height / 2;
+                const box = { x, y, width, height };
+                if (y < chart.plot.y + 2 || y + height > plotBottom - 2
+                    || noteBoxes.some(n => overlapsBox(box, n)) || bars.some(bar => overlapsBox(box, bar))
+                    || anchors.some(p => p.x >= x - 2 && p.x <= x + width + 2 && p.y >= y - 2 && p.y <= y + height + 2)
+                    || segments.some(segment => crossesBox(segment, box)))
+                    continue;
+                const leader = document.createElementNS(SVG_NS, 'line');
+                for (const [key, val] of Object.entries({ x1: point.x, y1: point.y, x2: Math.max(x, Math.min(x + width, point.x)),
+                    y2: Math.max(y, Math.min(y + height, point.y)) }))
+                    leader.setAttribute(key, String(val));
+                leader.setAttribute('stroke', this.theme.colors.edgeStroke);
+                leader.setAttribute('stroke-opacity', '.65');
+                g.insertBefore(leader, dot);
+                const panel = document.createElementNS(SVG_NS, 'rect');
+                for (const [key, val] of Object.entries({ ...box, rx: 3 }))
+                    panel.setAttribute(key, String(val));
+                panel.setAttribute('fill', this.theme.colors.background);
+                g.insertBefore(panel, dot);
+                const text = document.createElementNS(SVG_NS, 'text');
+                text.setAttribute('fill', this.theme.colors.nodeText);
+                text.setAttribute('text-anchor', 'middle');
+                text.setAttribute('font-family', this.theme.fontFamily);
+                this.paintLabelLines(text, lines.join('\n'), { x: x + width / 2, y: y + height / 2 }, size, 'center');
+                g.appendChild(text);
+                noteBoxes.push(box);
+                break;
+            }
+            // No safe text box: keep the exact caption on its focusable point.
+            if (!g.querySelector('text'))
+                g.setAttribute('data-xy-note-overflow', '');
+            group.appendChild(g);
+        }));
         svg.appendChild(group);
     }
     renderSankey(svg, layout) {
@@ -5123,7 +7384,7 @@ class SVGRenderer {
             { x: chart.plot.x, y: chart.plot.y + halfHeight, label: chart.quadrants[2], opacity: '.18' },
             { x: chart.plot.x + halfWidth, y: chart.plot.y + halfHeight, label: chart.quadrants[3], opacity: '.22' },
         ];
-        for (const cell of cells) {
+        for (const [i, cell] of cells.entries()) {
             const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
             rect.classList.add('quadrant-cell');
             rect.setAttribute('x', String(cell.x));
@@ -5133,8 +7394,9 @@ class SVGRenderer {
             rect.setAttribute('fill', this.theme.colors.subgraphFill);
             rect.setAttribute('fill-opacity', cell.opacity);
             group.appendChild(rect);
+            const requestedFill = chart.quadrant_text_fills?.[i] ?? undefined;
             if (cell.label)
-                this.appendQuadrantText(group, cell.label, cell.x + 12, cell.y + 22, 'start', this.theme.colors.edgeLabel, Math.max(10, this.theme.fontSize - 2));
+                this.appendQuadrantText(group, cell.label, cell.x + 12, cell.y + 22, 'start', isSafeColorValue(requestedFill) ? requestedFill : this.theme.colors.edgeLabel, Math.max(10, this.theme.fontSize - 2));
         }
         const addAxis = (x1, y1, x2, y2) => {
             const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
@@ -5151,31 +7413,166 @@ class SVGRenderer {
         addAxis(chart.plot.x, chart.plot.y + halfHeight, chart.plot.x + chart.plot.width, chart.plot.y + halfHeight);
         if (chart.title)
             this.appendQuadrantText(group, chart.title, chart.plot.x, chart.plot.y - 24, 'start', this.theme.colors.nodeText, this.theme.fontSize + 2);
+        let axisBottom = 0;
         if (chart.x_axis) {
-            this.appendQuadrantText(group, chart.x_axis[0], chart.plot.x, chart.plot.y + chart.plot.height + 22, 'start', this.theme.colors.nodeText, Math.max(10, this.theme.fontSize - 2));
-            this.appendQuadrantText(group, chart.x_axis[1], chart.plot.x + chart.plot.width, chart.plot.y + chart.plot.height + 22, 'end', this.theme.colors.nodeText, Math.max(10, this.theme.fontSize - 2));
+            const [left, right] = chart.x_axis;
+            const size = Math.max(10, this.theme.fontSize - 2);
+            const first = chart.plot.y + chart.plot.height + 22;
+            const measure = (line) => Math.max(this.measureText(line, size), Array.from(line).length * size * .61) * 1.1;
+            const maxWidth = (text) => Math.max(...text.split('\n').map(measure));
+            const gap = size + 3;
+            const spill = maxWidth(left) + maxWidth(right) + (right ? gap : 0) > chart.plot.width;
+            for (const [value, atRight] of [[left, false], [right, true]]) {
+                const lane = right ? (chart.plot.width - gap) / 2 : chart.plot.width;
+                const rows = spill ? wrapGraphemeCaption(value, lane, measure) : value.split('\n');
+                const extra = (rows.length - 1) * size * 1.2;
+                this.appendQuadrantText(group, rows.join('\n'), chart.plot.x + (atRight ? chart.plot.width : 0), first + extra / 2, atRight ? 'end' : 'start', this.theme.colors.nodeText, size);
+                axisBottom = Math.max(axisBottom, first + extra + size);
+            }
         }
         if (chart.y_axis) {
             this.appendQuadrantText(group, chart.y_axis[0], chart.plot.x - 12, chart.plot.y + chart.plot.height, 'end', this.theme.colors.nodeText, Math.max(10, this.theme.fontSize - 2));
             this.appendQuadrantText(group, chart.y_axis[1], chart.plot.x - 12, chart.plot.y + 10, 'end', this.theme.colors.nodeText, Math.max(10, this.theme.fontSize - 2));
         }
-        for (const point of chart.points) {
-            const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        const guideBoxes = [];
+        const labelBounds = (value, size, x, y, anchor = 'start') => {
+            const lines = value.split('\n');
+            const width = Math.max(...lines.map(line => Math.max(this.measureText(line, size), line.length * size * 0.61))) * 1.10;
+            const height = lines.length * size * 1.26;
+            return { x: x - (anchor === 'end' ? width : 0), y: y - size - (lines.length - 1) * size * .60, width, height };
+        };
+        for (const label of Array.from(group.querySelectorAll('text'))) {
+            const spans = Array.from(label.querySelectorAll('tspan'));
+            const labelText = spans.length ? spans.map(span => span.textContent ?? '').join('\n') : label.textContent ?? '';
+            guideBoxes.push(labelBounds(labelText, Number(label.getAttribute('font-size')), Number(label.getAttribute('x')), Number(label.getAttribute('y')), label.getAttribute('text-anchor') ?? 'start'));
+        }
+        const geometry = chart.points.map((point, index) => {
+            const circle = document.createElementNS(SVG_NS, 'circle');
             circle.classList.add('quadrant-point');
-            circle.setAttribute('cx', String(point.center.x));
-            circle.setAttribute('cy', String(point.center.y));
-            circle.setAttribute('r', String(point.radius ?? 5.5));
+            circle.dataset.pointIndex = String(index);
+            const { x, y } = point.center;
+            const radius = point.radius ?? 5.5;
+            const stroke = point.stroke_width ?? 2;
+            circle.setAttribute('cx', String(x));
+            circle.setAttribute('cy', String(y));
+            circle.setAttribute('r', String(radius));
             circle.setAttribute('fill', point.fill_color ?? this.theme.colors.arrowFill);
             circle.setAttribute('stroke', point.stroke_color ?? this.theme.colors.background);
-            circle.setAttribute('stroke-width', String(point.stroke_width ?? 2));
-            const description = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+            circle.setAttribute('stroke-width', String(stroke));
+            const description = document.createElementNS(SVG_NS, 'title');
             description.textContent = point.label;
             circle.appendChild(description);
             group.appendChild(circle);
-            const overlapsHeader = cells.some(cell => cell.label && point.center.y - 8 >= cell.y + 8
-                && point.center.y - 8 <= cell.y + 36 && point.center.x >= cell.x
-                && point.center.x <= cell.x + this.measureText(cell.label, this.theme.fontSize) + 16);
-            this.appendQuadrantText(group, point.label, point.center.x + 8, point.center.y + (overlapsHeader ? 18 : -8), 'start', this.theme.colors.nodeText, Math.max(10, this.theme.fontSize - 2), 'quadrant-point-label');
+            return { point, index, x, y, radius: radius + stroke / 2 };
+        });
+        const overlaps = (box, another) => box.x < another.x + another.width + 3 && box.x + box.width + 3 > another.x
+            && box.y < another.y + another.height + 3 && box.y + box.height + 3 > another.y;
+        const circleDistance = (box, x, y) => Math.hypot(Math.max(box.x - x, 0, x - box.x - box.width), Math.max(box.y - y, 0, y - box.y - box.height));
+        const size = Math.max(10, this.theme.fontSize - 2);
+        const { width } = layout.dimensions;
+        const height = Math.max(layout.dimensions.height, Math.ceil(axisBottom + 8));
+        const accepted = [];
+        const fallback = [];
+        const activeSeparators = [
+            { x: chart.plot.x + chart.plot.width / 2 - 1, y: chart.plot.y, width: 2, height: chart.plot.height },
+            { x: chart.plot.x, y: chart.plot.y + chart.plot.height / 2 - 1, width: chart.plot.width, height: 2 },
+        ];
+        for (const item of geometry) {
+            const { x, y, radius, point, index } = item;
+            const base = labelBounds(point.label, size, 0, 0);
+            const make = (bx, by) => ({ ...base, x: bx, y: by });
+            const legacy = labelBounds(point.label, size, x + 8, y - 8);
+            const positions = [legacy];
+            if (geometry.length <= 160) {
+                for (const gap of [6, 15, 28, 43, 64])
+                    for (const [dx, dy] of [
+                        [1, -1], [-1, -1], [1, 1], [-1, 1], [1, 0], [-1, 0], [0, -1], [0, 1],
+                    ]) {
+                        const r = radius + gap;
+                        positions.push(make(x + dx * r - (dx < 0 ? base.width : dx === 0 ? base.width / 2 : 0), y + dy * r - (dy < 0 ? base.height : dy === 0 ? base.height / 2 : 0)));
+                    }
+            }
+            let match = false;
+            for (const box of positions) {
+                if (box.x < 6 || box.y < 6 || box.x + box.width > width - 6 || box.y + box.height > height - 6
+                    || guideBoxes.some(b => overlaps(box, b)) || activeSeparators.some(b => overlaps(box, b))
+                    || geometry.some(g => circleDistance(box, g.x, g.y) < g.radius + 3))
+                    continue;
+                const to = { x: Math.min(box.x + box.width, Math.max(box.x, x)), y: Math.min(box.y + box.height, Math.max(box.y, y)) };
+                const distance = Math.hypot(to.x - x, to.y - y);
+                const from = { x: x + (to.x - x) * radius / distance, y: y + (to.y - y) * radius / distance };
+                const dx = to.x - from.x, dy = to.y - from.y;
+                const hitsNeighbor = geometry.some(g => {
+                    if (g.index === index)
+                        return false;
+                    const t = Math.max(0, Math.min(1, ((g.x - from.x) * dx + (g.y - from.y) * dy) / (dx * dx + dy * dy)));
+                    return Math.hypot(from.x + t * dx - g.x, from.y + t * dy - g.y) < g.radius + 1;
+                });
+                if (hitsNeighbor)
+                    continue;
+                guideBoxes.push(box);
+                accepted.push({ index, value: point.label, x: box.x, y: box.y - base.y, line: box !== legacy ? [from, to] : undefined });
+                match = true;
+                break;
+            }
+            if (!match)
+                fallback.push(item);
+        }
+        for (const label of accepted) {
+            if (!label.line)
+                continue;
+            const [from, to] = label.line;
+            const lead = document.createElementNS(SVG_NS, 'line');
+            lead.classList.add('quadrant-point-leader');
+            lead.dataset.pointIndex = String(label.index);
+            lead.setAttribute('x1', String(from.x));
+            lead.setAttribute('y1', String(from.y));
+            lead.setAttribute('x2', String(to.x));
+            lead.setAttribute('y2', String(to.y));
+            lead.setAttribute('stroke', this.theme.colors.subgraphStroke);
+            lead.setAttribute('stroke-width', '1');
+            group.appendChild(lead);
+        }
+        for (const label of accepted) {
+            this.appendQuadrantText(group, label.value, label.x, label.y, 'start', this.theme.colors.nodeText, size, 'quadrant-point-label');
+            group.lastElementChild.dataset.pointIndex = String(label.index);
+        }
+        let finalHeight = height;
+        if (fallback.length) {
+            const legend = document.createElementNS(SVG_NS, 'g');
+            legend.classList.add('quadrant-label-legend');
+            let y = height + 14;
+            for (const item of fallback) {
+                const xNorm = ((item.x - chart.plot.x) / chart.plot.width).toFixed(8).replace(/\.?0+$/, '');
+                const yNorm = (1 - (item.y - chart.plot.y) / chart.plot.height).toFixed(8).replace(/\.?0+$/, '');
+                this.appendQuadrantText(legend, `[${xNorm}, ${yNorm}]`, 18, y, 'start', this.theme.colors.edgeLabel, size, 'quadrant-legend-position');
+                const rows = [];
+                let row = '';
+                for (const c of Array.from(item.point.label)) {
+                    if (c === '\n') {
+                        rows.push(row);
+                        row = '';
+                        continue;
+                    }
+                    if (row && labelBounds(row + c, size, 0, 0).width > width - 36) {
+                        const boundary = row.lastIndexOf(' ') + 1 || row.length;
+                        rows.push(row.slice(0, boundary));
+                        row = row.slice(boundary);
+                    }
+                    row += c;
+                }
+                rows.push(row);
+                const ly = y + 1.4 * size + (rows.length - 1) * size * .6;
+                this.appendQuadrantText(legend, rows.join('\n'), 18, ly, 'start', this.theme.colors.nodeText, size, 'quadrant-point-label');
+                legend.lastElementChild.dataset.pointIndex = String(item.index);
+                y += (rows.length + 2) * size * 1.35;
+            }
+            group.appendChild(legend);
+            finalHeight = y;
+        }
+        if (finalHeight !== layout.dimensions.height) {
+            svg.setAttribute('height', String(finalHeight));
+            svg.setAttribute('viewBox', [0, 0, width, finalHeight].join(' '));
         }
         svg.appendChild(group);
     }
@@ -5200,12 +7597,15 @@ class SVGRenderer {
         // cells are looked up by id because a relationship may cross nesting levels.
         const nodeMap = new Map();
         const containers = new Set();
+        const containerObstacles = [];
         const collectNodes = (blocks) => {
+            const ids = [];
             for (const block of blocks)
                 if (block.children?.length && block.id)
                     containers.add(block.id);
             for (const block of blocks) {
                 if (block.id) {
+                    ids.push(block.id);
                     nodeMap.set(block.id, {
                         id: block.id,
                         label: block.label,
@@ -5215,9 +7615,17 @@ class SVGRenderer {
                         shape: block.shape ?? 'RoundedRect',
                     });
                 }
-                if (block.children?.length)
-                    collectNodes(block.children);
+                if (block.children?.length) {
+                    const descendants = collectNodes(block.children);
+                    ids.push(...descendants);
+                    containerObstacles.push({
+                        id: block.id ?? '',
+                        bounds: block.bounds,
+                        members: new Set(descendants),
+                    });
+                }
             }
+            return ids;
         };
         collectNodes(diagram.blocks);
         // Container frames sit behind the edges; leaves are painted last so their
@@ -5232,7 +7640,7 @@ class SVGRenderer {
         };
         drawContainers(diagram.blocks);
         const leaves = new Map([...nodeMap].filter(([id]) => !containers.has(id)));
-        const lanes = new EdgeLanes(leaves, this.theme, [], layout.edges.length);
+        const lanes = new EdgeLanes(leaves, this.theme, [], layout.edges.length, 'block', [], containerObstacles);
         const shortPaths = shortBlockPaths(diagram.blocks, layout.edges, nodeMap, this.theme);
         for (const [index, path] of shortPaths)
             lanes.reserve(layout.edges[index], path);
@@ -5356,12 +7764,18 @@ class SVGRenderer {
     }
     renderTreemap(svg, layout) {
         const chart = layout.treemap;
+        const forest = chart.options?.forest === true;
+        const format = chart.options?.value_format === undefined ? undefined : makeTreemapFormatter(chart.options.value_format);
+        if (forest) {
+            svg.style.backgroundColor = '#fff';
+            svg.setAttribute('data-treemap-theme', 'forest');
+        }
         const group = document.createElementNS('http://www.w3.org/2000/svg', 'g');
         group.classList.add('treemap');
         const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
         title.textContent = 'Treemap';
         group.appendChild(title);
-        const leafPalette = [
+        const leafPalette = forest ? ['#cde498', '#cdffb2', '#e1edb7', '#a7c884', '#dcf1cb'] : [
             this.theme.colors.nodeFill,
             this.theme.colors.subgraphFill,
             this.theme.colors.arrowFill,
@@ -5378,33 +7792,151 @@ class SVGRenderer {
             rect.setAttribute('width', String(node.bounds.width));
             rect.setAttribute('height', String(node.bounds.height));
             rect.setAttribute('rx', String(node.is_leaf ? Math.min(this.theme.nodeBorderRadius, 6) : 5));
-            rect.setAttribute('stroke', this.theme.colors.nodeStroke);
-            rect.setAttribute('stroke-width', node.is_leaf ? '1.25' : '1.5');
+            rect.setAttribute('stroke', isSafeColorValue(node.style?.stroke) ? node.style.stroke : forest ? '#326932' : this.theme.colors.nodeStroke);
+            rect.setAttribute('stroke-width', node.style?.stroke_width ?? (node.is_leaf ? '1.25' : '1.5'));
+            const fillColor = isSafeColorValue(node.style?.fill) ? node.style.fill : node.is_leaf
+                ? leafPalette[leafIndex % leafPalette.length] : forest ? '#a7c884' : this.theme.colors.subgraphFill;
+            rect.setAttribute('fill', fillColor);
             if (node.is_leaf) {
-                rect.setAttribute('fill', leafPalette[leafIndex % leafPalette.length]);
                 rect.setAttribute('fill-opacity', '.84');
                 leafIndex += 1;
             }
             else {
-                rect.setAttribute('fill', this.theme.colors.subgraphFill);
                 rect.setAttribute('fill-opacity', '.18');
             }
             const description = document.createElementNS('http://www.w3.org/2000/svg', 'title');
-            description.textContent = `${node.label}: ${node.value}`;
+            const value = format?.(node.value) ?? String(node.value);
+            description.textContent = `${node.label}: ${value}`;
+            if (format)
+                cell.setAttribute('data-treemap-raw-value', String(node.value));
             rect.appendChild(description);
             cell.appendChild(rect);
-            if (node.bounds.width >= 56 && node.bounds.height >= 28) {
+            const styledGroupHeader = !node.is_leaf && isSafeColorValue(node.style?.fill);
+            if (styledGroupHeader && node.bounds.height >= 24) {
+                const headerBand = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+                headerBand.classList.add('treemap-group-header');
+                headerBand.setAttribute('x', String(node.bounds.x));
+                headerBand.setAttribute('y', String(node.bounds.y));
+                headerBand.setAttribute('width', String(node.bounds.width));
+                headerBand.setAttribute('height', String(Math.min(22, node.bounds.height)));
+                headerBand.setAttribute('rx', '5');
+                headerBand.setAttribute('fill', fillColor);
+                headerBand.setAttribute('fill-opacity', '.92');
+                cell.appendChild(headerBand);
+            }
+            const left = node.bounds.width < 72 ? 5 : 8;
+            if (node.bounds.width >= 37 && node.bounds.height >= 28) {
                 const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
                 text.classList.add(node.is_leaf ? 'treemap-leaf-label' : 'treemap-group-label');
-                text.setAttribute('fill', node.is_leaf ? this.theme.colors.nodeText : this.theme.colors.edgeLabel);
+                const headerOpacity = node.is_leaf ? .84 : styledGroupHeader ? .92 : .18;
+                text.setAttribute('fill', isSafeColorValue(node.style?.color) ? node.style.color
+                    : forest ? '#15391d' : treemapReadableInk(fillColor, this.theme.colors.background, headerOpacity)
+                        ?? (node.is_leaf ? this.theme.colors.nodeText : this.theme.colors.edgeLabel));
                 text.setAttribute('font-family', this.theme.fontFamily);
                 text.setAttribute('font-weight', node.is_leaf ? '600' : '700');
-                this.paintLabelLines(text, node.is_leaf ? `${node.label} · ${node.value}` : node.label, { x: node.bounds.x + 8, y: node.bounds.y + (node.is_leaf ? 19 : 16) }, Math.max(10, this.theme.fontSize - (node.is_leaf ? 1 : 2)));
-                cell.appendChild(text);
+                const size = Math.max(10, this.theme.fontSize - (node.is_leaf ? 1 : 2));
+                const caption = (format || node.is_leaf)
+                    ? this.fitFormattedTreemapCaption(node.label, value, node.bounds.width - 2 * left, size, node.is_leaf ? node.bounds.height : 0)
+                    : this.fitTreemapGroupCaption(node.label, node.bounds.width - 2 * left, size);
+                if (caption) {
+                    const lineCount = caption.text.split('\n').length;
+                    const anchorY = node.bounds.y + (node.is_leaf ? 19 : 16) + ((lineCount - 1) * caption.size * 1.2) / 2;
+                    this.paintLabelLines(text, caption.text, { x: node.bounds.x + left, y: anchorY }, caption.size);
+                    cell.appendChild(text);
+                }
             }
             group.appendChild(cell);
         }
         svg.appendChild(group);
+    }
+    /** Prefer a second line over dropping or corrupting the displayed value. */
+    fitFormattedTreemapCaption(label, value, width, size, leafHeight) {
+        const measure = (text, px) => this.measureText(text, px) * 1.08;
+        if (label.includes('\n')) {
+            const explicitLines = label
+                .split('\n')
+                .map(line => line.replace(/[ \t]+/g, ' ').trim())
+                .filter(Boolean);
+            if (explicitLines.length >= 2) {
+                const inlineValue = [...explicitLines.slice(0, -1), `${explicitLines[explicitLines.length - 1]} · ${value}`];
+                const stackedValue = [...explicitLines, value];
+                for (const candidate of [inlineValue, stackedValue]) {
+                    for (let px = size; px >= 8.5; px -= .5) {
+                        const fitsHeight = leafHeight <= 0 || candidate.length * px * 1.2 + 12 <= leafHeight;
+                        if (fitsHeight && candidate.every(line => measure(line, px) <= width)) {
+                            return { text: candidate.join('\n'), size: px };
+                        }
+                    }
+                }
+            }
+        }
+        const orig = label.replace(/\s+/g, ' ').trim();
+        const full = `${orig} · ${value}`;
+        if (measure(full, size) <= width)
+            return { text: full, size };
+        const glyphs = Array.from(orig);
+        const shorten = (tail, px) => {
+            let lo = 0, hi = glyphs.length + 1;
+            while (hi - lo > 1) {
+                const mid = (hi + lo) >> 1;
+                if (measure(glyphs.slice(0, mid).join('') + tail, px) <= width)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            return lo ? glyphs.slice(0, lo).join('') + tail : '';
+        };
+        if (leafHeight >= 38) {
+            for (let px = Math.min(size, 14); px >= 8.5; px -= .5) {
+                if (measure(value, px) > width)
+                    continue;
+                const first = measure(orig, px) <= width ? orig : shorten('…', px);
+                return { text: first ? first + '\n' + value : value, size: px };
+            }
+        }
+        else {
+            for (let px = Math.min(size, 14); px >= 8.5; px -= .5) {
+                if (measure(value, px) > width)
+                    continue;
+                const compact = shorten(`… · ${value}`, px);
+                return { text: compact || value, size: px };
+            }
+        }
+        // The full label and complete value are still available in the SVG title.
+        return undefined;
+    }
+    fitTreemapGroupCaption(label, width, size) {
+        const measure = (text, px) => this.measureText(text, px) * 1.08;
+        if (label.includes('\n')) {
+            const explicitLines = label
+                .split('\n')
+                .map(line => line.replace(/[ \t]+/g, ' ').trim())
+                .filter(Boolean);
+            if (explicitLines.length >= 2) {
+                for (let px = size; px >= 8.5; px -= .5) {
+                    if (explicitLines.every(line => measure(line, px) <= width)) {
+                        return { text: explicitLines.join('\n'), size: px };
+                    }
+                }
+            }
+        }
+        const orig = label.replace(/\s+/g, ' ').trim();
+        if (measure(orig, size) <= width)
+            return { text: orig, size };
+        for (let px = Math.min(size, 14); px >= 8.5; px -= .5) {
+            if (measure(orig, px) <= width)
+                return { text: orig, size: px };
+        }
+        const glyphs = Array.from(orig);
+        let lo = 0, hi = glyphs.length + 1;
+        while (hi - lo > 1) {
+            const mid = (hi + lo) >> 1;
+            if (measure(glyphs.slice(0, mid).join('') + '…', 8.5) <= width)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        return lo ? { text: glyphs.slice(0, lo).join('') + '…', size: 8.5 } : undefined;
     }
     renderRadar(svg, layout) {
         const chart = layout.radar;
@@ -5498,10 +8030,84 @@ class SVGRenderer {
             this.paintLabelLines(title, chart.title, { x: chart.center.x, y: Math.max(28, chart.center.y - chart.radius - 68) }, this.theme.fontSize + 3);
             group.appendChild(title);
         }
+        if (chart.show_legend !== false) {
+            this.renderRadarLegend(svg, group, layout.dimensions, chart.curves.map(curve => curve.label), palette);
+        }
         svg.appendChild(group);
+    }
+    renderRadarLegend(svg, group, frame, labels, palette) {
+        const size = Math.max(10, this.theme.fontSize - 1);
+        const gap = 22;
+        const mark = 28;
+        const available = frame.width - 48;
+        const measure = (label) => Math.max(this.measureText(label, size), Array.from(label).length * size * .61) * 1.08;
+        const items = labels.map((label, i) => {
+            const lines = wrapGraphemeCaption(label, available - mark, measure);
+            return { i, lines, width: Math.max(...lines.map(measure)) + mark, color: palette[i % palette.length] };
+        });
+        const rows = [];
+        let row = [];
+        let used = 0;
+        for (const item of items) {
+            if (row.length && used + gap + item.width > available) {
+                rows.push(row);
+                row = [];
+                used = 0;
+            }
+            used += item.width + (row.length ? gap : 0);
+            row.push(item);
+        }
+        if (row.length)
+            rows.push(row);
+        if (!rows.length)
+            return;
+        const legend = document.createElementNS(SVG_NS, 'g');
+        legend.classList.add('radar-legend');
+        legend.setAttribute('role', 'list');
+        let y = frame.height - 10;
+        for (const entries of rows) {
+            const width = entries.reduce((sum, item) => sum + item.width, 0) + (entries.length - 1) * gap;
+            let x = (frame.width - width) / 2;
+            for (const item of entries) {
+                const entry = document.createElementNS(SVG_NS, 'g');
+                entry.classList.add('radar-legend-item');
+                entry.dataset.curveIndex = String(item.i);
+                entry.setAttribute('role', 'listitem');
+                const swatch = document.createElementNS(SVG_NS, 'line');
+                swatch.classList.add('radar-legend-swatch');
+                const baseline = y - size * .32;
+                swatch.setAttribute('x1', String(x));
+                swatch.setAttribute('x2', String(x + 18));
+                swatch.setAttribute('y1', String(baseline));
+                swatch.setAttribute('y2', String(baseline));
+                swatch.setAttribute('stroke', item.color);
+                swatch.setAttribute('stroke-width', '2.25');
+                swatch.setAttribute('stroke-linecap', 'round');
+                entry.appendChild(swatch);
+                const text = document.createElementNS(SVG_NS, 'text');
+                text.classList.add('radar-legend-label');
+                text.setAttribute('fill', this.theme.colors.nodeText);
+                text.setAttribute('font-family', this.theme.fontFamily);
+                const baselineShift = (item.lines.length - 1) * size * .6;
+                this.paintLabelLines(text, item.lines.join('\n'), { x: x + mark, y: y + baselineShift }, size);
+                entry.appendChild(text);
+                legend.appendChild(entry);
+                x += item.width + gap;
+            }
+            y += Math.max(...entries.map(item => item.lines.length)) * size * 1.2 + 10;
+        }
+        group.appendChild(legend);
+        const height = Math.ceil(y + 8);
+        svg.setAttribute('height', String(height));
+        svg.setAttribute('viewBox', [0, 0, frame.width, height].join(' '));
     }
     renderPacket(svg, layout) {
         const chart = layout.packet;
+        const background = this.theme.colors.background;
+        const preferredInk = this.theme.colors.nodeText;
+        const canvasInk = packetInk(preferredInk, background);
+        const requested = isHexColor(chart.leading_bit_color) ? chart.leading_bit_color : undefined;
+        const leadingInk = requested ? packetInk(requested, background, undefined, 1, true) : undefined;
         const group = document.createElementNS('http://www.w3.org/2000/svg', 'g');
         group.classList.add('packet');
         const accessibleTitle = document.createElementNS('http://www.w3.org/2000/svg', 'title');
@@ -5511,17 +8117,48 @@ class SVGRenderer {
             const title = document.createElementNS('http://www.w3.org/2000/svg', 'text');
             title.classList.add('packet-title');
             title.setAttribute('text-anchor', 'middle');
-            title.setAttribute('fill', this.theme.colors.nodeText);
+            title.setAttribute('fill', canvasInk);
             title.setAttribute('font-family', this.theme.fontFamily);
             title.setAttribute('font-weight', '700');
             this.paintLabelLines(title, chart.title, { x: layout.dimensions.width / 2, y: 56 }, this.theme.fontSize + 3);
             group.appendChild(title);
         }
         const palette = [this.theme.colors.nodeFill, this.theme.colors.subgraphFill, this.theme.colors.arrowFill, this.theme.colors.nodeStroke];
+        const font = Math.max(10, this.theme.fontSize - 1);
+        const measure = (value, size) => Math.max(this.measureText(value, size, 600) * 1.06, [...value].reduce((sum, c) => sum + (/[^\u0000-\u00ff]/u.test(c) ? 1 : .57), 0) * size);
+        const makeText = (kind, align, weight = '600') => {
+            const label = document.createElementNS(SVG_NS, 'text');
+            label.classList.add(kind);
+            label.setAttribute('text-anchor', align);
+            label.setAttribute('fill', canvasInk);
+            label.setAttribute('font-family', this.theme.fontFamily);
+            label.setAttribute('font-weight', weight);
+            return label;
+        };
+        for (const bit of chart.bit_labels ?? []) {
+            const label = makeText('packet-bit-number', 'middle', '500');
+            if (bit.leading && requested && leadingInk) {
+                label.setAttribute('fill', leadingInk);
+                label.setAttribute('data-packet-requested-fill', requested);
+            }
+            const value = String(bit.bit);
+            // Dense absolute numbering must stay inside its own column.
+            const size = Math.min(10, 26 / value.length);
+            this.paintLabelLines(label, value, bit.center, size, 'center');
+            group.appendChild(label);
+        }
+        const notes = document.createElementNS(SVG_NS, 'g');
+        notes.classList.add('packet-field-notes');
+        const gutter = 40;
+        const lastRowBottom = chart.repeat_segment_keys
+            ? chart.fields.reduce((bottom, field) => field.segments.reduce((n, b) => Math.max(n, b.y + b.height), bottom), 0)
+            : undefined;
+        let notesBottom = lastRowBottom === undefined ? layout.dimensions.height + 6 : lastRowBottom + 22;
+        const panelInk = palette.map(fill => packetInk(preferredInk, background, fill, .82));
         chart.fields.forEach((field, fieldIndex) => {
             const fieldGroup = document.createElementNS('http://www.w3.org/2000/svg', 'g');
             fieldGroup.classList.add('packet-field');
-            field.segments.forEach((bounds, segmentIndex) => {
+            field.segments.forEach(bounds => {
                 const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
                 rect.classList.add('packet-segment');
                 rect.setAttribute('x', String(bounds.x));
@@ -5537,34 +8174,76 @@ class SVGRenderer {
                 description.textContent = `${field.start}-${field.end}: ${field.label}`;
                 rect.appendChild(description);
                 fieldGroup.appendChild(rect);
-                if (segmentIndex === 0 && bounds.width >= 54) {
-                    const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-                    label.classList.add('packet-field-label');
-                    label.setAttribute('text-anchor', 'middle');
-                    label.setAttribute('dominant-baseline', 'middle');
-                    label.setAttribute('fill', this.theme.colors.nodeText);
-                    label.setAttribute('font-family', this.theme.fontFamily);
-                    label.setAttribute('font-weight', '600');
-                    this.paintLabelLines(label, field.label, { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }, Math.max(10, this.theme.fontSize - 1));
-                    fieldGroup.appendChild(label);
-                }
             });
+            const lines = field.label.split('\n');
+            const width = Math.max(...lines.map(line => measure(line, font)));
+            // Keep a single inline caption on the first segment that can fully contain it.
+            // Both ends of a split field need a visible identity; a colored
+            // box alone is ambiguous when two fields share a palette color.
+            const repeats = chart.repeat_segment_keys && field.segments.length > 1;
+            const inline = repeats ? undefined : field.segments.find(bounds => width + 12 <= bounds.width
+                && lines.length * font * 1.2 + 8 <= bounds.height);
+            if (inline) {
+                const label = makeText('packet-field-label', 'middle');
+                label.setAttribute('fill', panelInk[fieldIndex % palette.length]);
+                label.setAttribute('dominant-baseline', 'middle');
+                this.paintLabelLines(label, field.label, {
+                    x: inline.x + inline.width / 2, y: inline.y + inline.height / 2,
+                }, font);
+                fieldGroup.appendChild(label);
+            }
+            else if (field.segments.length) {
+                // A keyed visible note retains the full caption and exact range. Do
+                // not make neighboring bits wider or paint a label over another field.
+                const blocks = repeats ? field.segments
+                    : [field.segments.reduce((max, part) => part.width > max.width ? part : max)];
+                const index = String(fieldIndex + 1);
+                const keyFont = Math.min(font, 10);
+                const range = `${field.start}-${field.end}`;
+                for (const bounds of blocks) {
+                    const key = makeText('packet-field-key', 'middle');
+                    key.setAttribute('fill', panelInk[fieldIndex % palette.length]);
+                    key.setAttribute('data-bit-range', range);
+                    this.paintLabelLines(key, measure(index, keyFont) <= bounds.width - 4 ? index : [...index].join('\n'), {
+                        x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2,
+                    }, keyFont, 'center');
+                    fieldGroup.appendChild(key);
+                }
+                const rangeLabel = field.start === field.end ? String(field.start) : `${field.start}–${field.end}`;
+                const caption = `${index} · ${rangeLabel}: ${field.label}`;
+                const note = makeText('packet-field-note', 'start');
+                note.setAttribute('data-bit-range', range);
+                const rows = wrapGraphemeCaption(caption, layout.dimensions.width - 2 * gutter, text => measure(text, font));
+                const rowHeight = font * 1.2;
+                this.paintLabelLines(note, rows.join('\n'), {
+                    x: gutter, y: notesBottom + rows.length * rowHeight / 2,
+                }, font, 'center');
+                notesBottom += rows.length * rowHeight + 6;
+                notes.appendChild(note);
+            }
             group.appendChild(fieldGroup);
         });
+        if (notes.childElementCount) {
+            group.appendChild(notes);
+            const height = notesBottom + 12;
+            svg.setAttribute('height', String(height));
+            svg.setAttribute('viewBox', `0 0 ${layout.dimensions.width} ${height}`);
+        }
         svg.appendChild(group);
     }
     renderVenn(svg, layout) {
         const chart = layout.venn;
-        const group = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        const group = document.createElementNS(SVG_NS, 'g');
         group.classList.add('venn');
-        const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+        const title = document.createElementNS(SVG_NS, 'title');
         title.textContent = chart.title || 'Venn diagram';
         group.appendChild(title);
         const palette = ['#8b5cf6', '#38bdf8', '#f472b6', '#fbbf24'];
+        const byId = new Map(chart.sets.map(set => [set.id, set]));
         chart.sets.forEach((set, index) => {
-            const setGroup = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+            const setGroup = document.createElementNS(SVG_NS, 'g');
             setGroup.classList.add('venn-set');
-            const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+            const circle = document.createElementNS(SVG_NS, 'circle');
             circle.setAttribute('cx', String(set.center.x));
             circle.setAttribute('cy', String(set.center.y));
             circle.setAttribute('r', String(set.radius));
@@ -5572,38 +8251,199 @@ class SVGRenderer {
             circle.setAttribute('fill-opacity', '.25');
             circle.setAttribute('stroke', palette[index % palette.length]);
             circle.setAttribute('stroke-width', '2');
+            if (set.size !== undefined) {
+                setGroup.setAttribute('data-venn-set', set.id);
+                circle.setAttribute('data-venn-area', String(set.size));
+                const other = chart.sets[0];
+                if (index === 1 && other?.radius === set.radius && other.center.x === set.center.x) {
+                    circle.setAttribute('fill-opacity', '0');
+                    circle.setAttribute('stroke-dasharray', '6 4');
+                }
+            }
             setGroup.appendChild(circle);
-            const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-            label.classList.add('venn-set-label');
-            label.setAttribute('text-anchor', 'middle');
-            label.setAttribute('fill', this.theme.colors.nodeText);
-            label.setAttribute('font-family', this.theme.fontFamily);
-            label.setAttribute('font-weight', '700');
-            this.paintLabelLines(label, set.label, { x: set.center.x, y: set.center.y - set.radius * .58 }, this.theme.fontSize);
-            setGroup.appendChild(label);
             group.appendChild(setGroup);
         });
+        const captionWidth = (line, size) => Math.max(this.measureText(line, size), line.length * size * .6) * 1.14;
+        const fitNote = (id, label, size, maxWidth) => {
+            const rows = wrapGraphemeCaption(label, maxWidth, line => captionWidth(line, size));
+            return { id, label, rows, height: rows.length * size * 1.3,
+                width: Math.max(...rows.map(line => captionWidth(line, size))) };
+        };
+        const entries = [
+            ...chart.sets.map(set => ({ label: set.label, ids: [set.id], at: set.center, type: 'set', area: set.size, notes: set.notes })),
+            ...chart.unions.map(union => ({
+                label: union.label, ids: [...new Set(union.member_ids ?? [])],
+                at: union.position, type: 'union', area: union.size, notes: union.notes,
+            })),
+        ].map((item, index) => {
+            const size = this.theme.fontSize + (item.type === 'union' ? 1 : 0);
+            const lines = item.label.split('\n');
+            const titleHeight = lines.length * size * 1.3;
+            const noteSize = Math.max(10, size - 1);
+            const notes = (item.notes ?? []).map(({ id, label }) => fitNote(id, label, noteSize, 155));
+            const titleWidth = Math.max(...lines.map(line => captionWidth(line, size)));
+            const width = Math.max(titleWidth, ...notes.map(note => note.width));
+            const height = titleHeight + notes.reduce((total, note) => total + note.height + 4, 0);
+            return { ...item, index, size, width, height, titleWidth, titleHeight, noteSize, notes };
+        });
+        const positions = new Map();
         const occupied = [];
-        for (const union of chart.unions) {
-            const label = document.createElementNS(SVG_NS, 'text');
-            label.classList.add('venn-union-label');
-            label.setAttribute('text-anchor', 'middle');
-            label.setAttribute('dominant-baseline', 'middle');
-            label.setAttribute('fill', this.theme.colors.nodeText);
-            label.setAttribute('font-family', this.theme.fontFamily);
-            label.setAttribute('font-weight', '700');
-            const size = this.theme.fontSize + 1;
-            const width = this.measureText(union.label, size) * 1.16;
-            const step = size + 8;
-            const x = union.position.x;
-            const free = (y) => !occupied.some(b => Math.abs(b.x - x) < (b.width + width) / 2 + 5 && Math.abs(b.y - y) < step);
-            const y = [0, -1, 1, -2, 2].map(n => union.position.y + n * step).find(free) ?? union.position.y;
-            occupied.push({ x, y, width, height: step });
-            this.paintLabelLines(label, union.label, { x, y }, size);
-            group.appendChild(label);
+        const sorted = [...entries].sort((a, b) => b.ids.length - a.ids.length || b.width - a.width || a.index - b.index);
+        // Only search a bounded number of regions; any label with no safe room
+        // remains readable in a keyed legend, never assigned to the wrong arcs.
+        if (chart.sets.length <= 8) {
+            for (const item of sorted.slice(0, 64)) {
+                if (!item.ids.length || !item.ids.every(id => byId.has(id)))
+                    continue;
+                const place = (width, height) => vennRegionLabel(chart.sets, item.ids, width, height, item.at, occupied);
+                let result = place(item.width, item.height);
+                // When a multi-word union/set title is just slightly too wide for a
+                // single line inside its overlap crescent, try wrapping cleanly into 2
+                // lines at word/separator boundaries before falling back to the legend.
+                if (!result && /[\s\-/]/.test(item.label) && !item.label.includes('\n')) {
+                    const tryWidths = [Math.ceil(item.titleWidth * 0.68), 112, 92, 76];
+                    for (const maxW of tryWidths) {
+                        const wrapped = wrapGraphemeCaption(item.label, maxW, line => captionWidth(line, item.size));
+                        if (wrapped.length < 2 || wrapped.length > 2)
+                            continue;
+                        // Never break inside a word just to squeeze an oversized phrase in.
+                        const rejoined = wrapped.join(' ').replace(/\s+/g, ' ');
+                        const normalized = item.label.replace(/\s+/g, ' ');
+                        if (rejoined !== normalized && wrapped.join('') !== item.label)
+                            continue;
+                        const newTitleW = Math.max(...wrapped.map(line => captionWidth(line, item.size)));
+                        const newTitleH = wrapped.length * item.size * 1.3;
+                        const width = Math.max(newTitleW, ...item.notes.map(note => note.width));
+                        const height = newTitleH + item.notes.reduce((total, note) => total + note.height + 4, 0);
+                        result = place(width, height);
+                        if (result) {
+                            item.label = wrapped.join('\n');
+                            item.titleWidth = newTitleW;
+                            item.titleHeight = newTitleH;
+                            item.width = width;
+                            item.height = height;
+                            break;
+                        }
+                    }
+                }
+                // A crescent can be too narrow for the same phrasing on one line.
+                // Reflow the entire group before sending any of its notes to the legend.
+                if (!result && item.notes.length) {
+                    for (const maxWidth of [118, 98, 82, 66]) {
+                        const reflowed = item.notes.map(n => fitNote(n.id, n.label, item.noteSize, maxWidth));
+                        const width = Math.max(item.titleWidth, ...reflowed.map(note => note.width));
+                        const height = item.titleHeight + reflowed.reduce((total, note) => total + note.height + 4, 0);
+                        result = place(width, height);
+                        if (result) {
+                            item.notes = reflowed;
+                            break;
+                        }
+                    }
+                }
+                if (result) {
+                    occupied.push(result);
+                    positions.set(item.index, result);
+                }
+            }
+        }
+        const makeText = (item) => {
+            const text = document.createElementNS(SVG_NS, 'text');
+            text.classList.add(item.type === 'set' ? 'venn-set-label' : 'venn-union-label');
+            text.setAttribute('fill', this.theme.colors.nodeText);
+            text.setAttribute('font-family', this.theme.fontFamily);
+            text.setAttribute('font-weight', '700');
+            if (item.ids.length)
+                text.setAttribute('data-member-ids', item.ids.join(' '));
+            if (item.area !== undefined)
+                text.setAttribute('data-venn-area', String(item.area));
+            return text;
+        };
+        const makeNote = (item, id) => {
+            const note = document.createElementNS(SVG_NS, 'text');
+            note.classList.add('venn-annotation');
+            note.setAttribute('data-note-id', id);
+            note.setAttribute('data-member-ids', item.ids.join(' '));
+            note.setAttribute('fill', this.theme.colors.edgeLabel);
+            note.setAttribute('font-family', this.theme.fontFamily);
+            note.setAttribute('font-weight', '400');
+            return note;
+        };
+        const legend = document.createElementNS(SVG_NS, 'g');
+        legend.classList.add('venn-legend');
+        let newHeight = Math.max(70, ...chart.sets.map(set => set.center.y + set.radius)) + 16;
+        const wrap = (value, size) => value.split('\n').flatMap(line => {
+            const rows = [];
+            let row = '';
+            const limit = layout.dimensions.width - 48;
+            for (const c of Array.from(line)) {
+                if (row && Math.max(this.measureText(row + c, size), (row.length + c.length) * size * .6) > limit) {
+                    const boundary = Math.max(row.lastIndexOf(' '), row.lastIndexOf('\t')) + 1;
+                    const split = boundary || row.length;
+                    rows.push(row.slice(0, split));
+                    row = row.slice(split);
+                }
+                row += c;
+            }
+            rows.push(row);
+            return rows;
+        });
+        const legendText = (node, value, size, indent = 0) => {
+            const lines = indent ? wrapGraphemeCaption(value, layout.dimensions.width - 48 - indent, line => captionWidth(line, size)) : wrap(value, size);
+            node.setAttribute('text-anchor', 'start');
+            const step = size * 1.25;
+            newHeight += step;
+            const y = newHeight + (lines.length - 1) * step / 2;
+            this.paintLabelLines(node, lines.join('\n'), { x: 24 + indent, y }, size);
+            newHeight += (lines.length - 1) * step;
+            legend.appendChild(node);
+        };
+        for (const item of entries) {
+            const text = makeText(item);
+            const position = positions.get(item.index);
+            if (position) {
+                text.setAttribute('text-anchor', 'middle');
+                const x = position.x + position.width / 2;
+                this.paintLabelLines(text, item.label, { x, y: position.y + item.titleHeight / 2 }, item.size, 'center');
+                group.appendChild(text);
+                let top = position.y + item.titleHeight;
+                for (const note of item.notes) {
+                    const node = makeNote(item, note.id);
+                    node.setAttribute('text-anchor', 'middle');
+                    this.paintLabelLines(node, note.rows.join('\n'), { x, y: top + 4 + note.height / 2 }, item.noteSize, 'center');
+                    group.appendChild(node);
+                    top += 4 + note.height;
+                }
+            }
+            else {
+                newHeight += 8;
+                const key = makeText(item);
+                key.setAttribute('class', 'venn-legend-key');
+                const names = item.ids.map(id => byId.get(id)?.label ?? id);
+                const legendLabel = names.length ? names.join(' ∩ ') : 'Unmapped overlap';
+                const fullKey = item.area === undefined ? legendLabel : `${legendLabel} · ${item.area}`;
+                if (item.notes.length && item.label === legendLabel) {
+                    legendText(text, fullKey, item.size);
+                }
+                else {
+                    legendText(key, fullKey, this.theme.fontSize);
+                    if (item.notes.length)
+                        newHeight += 3;
+                    legendText(text, item.label, item.size);
+                }
+                for (const note of item.notes) {
+                    newHeight += 3;
+                    legendText(makeNote(item, note.id), note.label, item.noteSize, 12);
+                }
+            }
+        }
+        if (legend.childElementCount) {
+            group.appendChild(legend);
+            const height = Math.max(layout.dimensions.height, newHeight + 20);
+            svg.setAttribute('height', String(height));
+            svg.setAttribute('viewBox', [0, 0, layout.dimensions.width, height].join(' '));
         }
         if (chart.title) {
-            const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+            const text = document.createElementNS(SVG_NS, 'text');
             text.classList.add('venn-title');
             text.setAttribute('text-anchor', 'middle');
             text.setAttribute('fill', this.theme.colors.nodeText);
@@ -5627,8 +8467,8 @@ class SVGRenderer {
         marker.setAttribute('viewBox', '0 0 10 10');
         marker.setAttribute('refX', '8');
         marker.setAttribute('refY', '5');
-        marker.setAttribute('markerWidth', '5');
-        marker.setAttribute('markerHeight', '5');
+        marker.setAttribute('markerWidth', '6');
+        marker.setAttribute('markerHeight', '6');
         marker.setAttribute('orient', 'auto');
         const markerPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
         markerPath.setAttribute('d', 'M 0 0 L 10 5 L 0 10 z');
@@ -5637,7 +8477,8 @@ class SVGRenderer {
         defs.appendChild(marker);
         group.appendChild(defs);
         const domains = new Map(chart.domains.map(domain => [domain.id, domain]));
-        const text = (value, x, y, className, size, weight = '500') => {
+        const confusion = domains.get('confusion');
+        const text = (value, x, y, className, size, weight = '500', parent = group) => {
             const element = document.createElementNS('http://www.w3.org/2000/svg', 'text');
             element.classList.add(className);
             element.setAttribute('text-anchor', 'middle');
@@ -5645,9 +8486,21 @@ class SVGRenderer {
             element.setAttribute('font-family', this.theme.fontFamily);
             element.setAttribute('font-weight', weight);
             this.paintLabelLines(element, value, { x, y }, size);
-            group.appendChild(element);
+            parent.appendChild(element);
         };
-        for (const domain of chart.domains) {
+        const domainLayer = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        const itemLayer = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        const confusionLayer = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        const transitionLayer = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        group.append(domainLayer, itemLayer, confusionLayer, transitionLayer);
+        const itemObstacles = [];
+        const titleObstacles = [];
+        const domainItemBoxes = new Map();
+        if (chart.title) {
+            const titleW = this.measureText(chart.title, this.theme.fontSize + 5) + 16;
+            titleObstacles.push({ x: layout.dimensions.width / 2 - titleW / 2, y: 20, width: titleW, height: 28 });
+        }
+        const paintDomain = (domain, targetLayer, itemsTarget) => {
             const element = document.createElementNS('http://www.w3.org/2000/svg', domain.id === 'confusion' ? 'ellipse' : 'rect');
             element.classList.add('cynefin-domain');
             if (domain.id === 'confusion')
@@ -5669,39 +8522,15 @@ class SVGRenderer {
             element.setAttribute('fill-opacity', domain.id === 'confusion' ? '.88' : '.42');
             element.setAttribute('stroke', this.theme.colors.subgraphStroke);
             element.setAttribute('stroke-width', domain.id === 'confusion' ? '2' : '1.25');
-            group.appendChild(element);
-            text(domain.label, domain.bounds.x + domain.bounds.width / 2, domain.bounds.y + 31, 'cynefin-domain-label', Math.max(11, this.theme.fontSize - 1), '700');
-        }
-        for (const transition of chart.transitions) {
-            const from = domains.get(transition.from);
-            const to = domains.get(transition.to);
-            if (!from || !to)
-                continue;
-            const start = { x: from.bounds.x + from.bounds.width / 2, y: from.bounds.y + from.bounds.height / 2 };
-            const end = { x: to.bounds.x + to.bounds.width / 2, y: to.bounds.y + to.bounds.height / 2 };
-            const line = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-            line.classList.add('cynefin-transition');
-            line.setAttribute('d', `M ${start.x} ${start.y} L ${end.x} ${end.y}`);
-            line.setAttribute('fill', 'none');
-            line.setAttribute('stroke', this.theme.colors.edgeStroke);
-            line.setAttribute('stroke-opacity', '.68');
-            line.setAttribute('stroke-width', '1.5');
-            line.setAttribute('marker-end', 'url(#cynefin-arrow)');
-            group.appendChild(line);
-            if (transition.label) {
-                // Both diagonals pass through the central domain: keep their labels
-                // on the source-side third, not on the central node.
-                const fraction = start.x !== end.x && start.y !== end.y ? .26 : .5;
-                text(transition.label, start.x + (end.x - start.x) * fraction, start.y + (end.y - start.y) * fraction - 6, 'cynefin-transition-label', Math.max(10, this.theme.fontSize - 3));
-            }
-        }
-        for (const domain of chart.domains) {
-            // Items stack from a fixed top anchor and advance by each item's real
-            // height plus the 8px gap: single-line items keep the historical 34px
-            // pitch, multi-line items grow the pitch instead of overlapping the
-            // next item (the confusion domain's old 24px pitch overlapped even
-            // single-line items by 2px).
+            targetLayer.appendChild(element);
+            const headerSize = Math.max(11, this.theme.fontSize - 1);
+            const headerX = domain.bounds.x + domain.bounds.width / 2;
+            const headerY = domain.bounds.y + 31;
+            text(domain.label, headerX, headerY, 'cynefin-domain-label', headerSize, '700', targetLayer);
+            const headerW = this.measureText(domain.label, headerSize) + 12;
+            titleObstacles.push({ x: headerX - headerW / 2, y: headerY - headerSize, width: headerW, height: headerSize + 6 });
             let itemCursorY = domain.bounds.y + (domain.id === 'confusion' ? 40 : 49);
+            const boxes = [];
             for (const item of domain.items) {
                 const itemGroup = document.createElementNS('http://www.w3.org/2000/svg', 'g');
                 itemGroup.classList.add('cynefin-item');
@@ -5711,9 +8540,12 @@ class SVGRenderer {
                 const itemHeight = Math.max(26, itemLines.length * 15 + 9);
                 const center = { x: domain.bounds.x + domain.bounds.width / 2, y: itemCursorY + itemHeight / 2 };
                 itemCursorY += itemHeight + 8;
+                const itemBox = { x: center.x - width / 2, y: center.y - itemHeight / 2, width, height: itemHeight };
+                boxes.push(itemBox);
+                itemObstacles.push(itemBox);
                 const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-                rect.setAttribute('x', String(center.x - width / 2));
-                rect.setAttribute('y', String(center.y - itemHeight / 2));
+                rect.setAttribute('x', String(itemBox.x));
+                rect.setAttribute('y', String(itemBox.y));
                 rect.setAttribute('width', String(width));
                 rect.setAttribute('height', String(itemHeight));
                 rect.setAttribute('rx', '8');
@@ -5727,7 +8559,238 @@ class SVGRenderer {
                 label.setAttribute('font-family', this.theme.fontFamily);
                 this.paintLabelLines(label, item.label, { x: center.x, y: center.y + 4 }, Math.max(10, this.theme.fontSize - 2));
                 itemGroup.appendChild(label);
-                group.appendChild(itemGroup);
+                itemsTarget.appendChild(itemGroup);
+            }
+            domainItemBoxes.set(domain.id, boxes);
+        };
+        for (const domain of chart.domains) {
+            if (domain.id !== 'confusion')
+                paintDomain(domain, domainLayer, itemLayer);
+        }
+        if (confusion)
+            paintDomain(confusion, confusionLayer, confusionLayer);
+        const centerOf = (b) => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 });
+        const clipBoundary = (domain, toward, pad = 3) => {
+            const c = centerOf(domain.bounds);
+            const dx = toward.x - c.x;
+            const dy = toward.y - c.y;
+            if (Math.hypot(dx, dy) < 1e-6)
+                return c;
+            if (domain.id === 'confusion') {
+                const rx = domain.bounds.width / 2 + pad;
+                const ry = domain.bounds.height / 2 + pad;
+                const scale = 1 / Math.hypot(dx / rx, dy / ry);
+                return { x: c.x + dx * scale, y: c.y + dy * scale };
+            }
+            const hw = domain.bounds.width / 2 + pad;
+            const hh = domain.bounds.height / 2 + pad;
+            const scale = Math.min(Math.abs(dx) > 1e-6 ? hw / Math.abs(dx) : Infinity, Math.abs(dy) > 1e-6 ? hh / Math.abs(dy) : Infinity);
+            return { x: c.x + dx * scale, y: c.y + dy * scale };
+        };
+        const overlapsBox = (a, b, gap = 3) => a.x < b.x + b.width + gap && b.x < a.x + a.width + gap
+            && a.y < b.y + b.height + gap && b.y < a.y + a.height + gap;
+        const evalQuad = (p0, c, p2, t) => {
+            const u = 1 - t;
+            return {
+                x: u * u * p0.x + 2 * u * t * c.x + t * t * p2.x,
+                y: u * u * p0.y + 2 * u * t * c.y + t * t * p2.y,
+            };
+        };
+        const evalQuadTangent = (p0, c, p2, t) => {
+            const dx = 2 * (1 - t) * (c.x - p0.x) + 2 * t * (p2.x - c.x);
+            const dy = 2 * (1 - t) * (c.y - p0.y) + 2 * t * (p2.y - c.y);
+            const len = Math.hypot(dx, dy) || 1;
+            return { x: dx / len, y: dy / len };
+        };
+        const placedLabels = [];
+        const labelSize = Math.max(10, this.theme.fontSize - 3);
+        const pairSet = new Set(chart.transitions.map(t => `${t.from}->${t.to}`));
+        const routes = [];
+        for (const transition of chart.transitions) {
+            const from = domains.get(transition.from);
+            const to = domains.get(transition.to);
+            if (!from || !to)
+                continue;
+            const fromC = centerOf(from.bounds);
+            const toC = centerOf(to.bounds);
+            const isDiagonal = from.id !== 'confusion' && to.id !== 'confusion'
+                && Math.abs(fromC.x - toC.x) > 10 && Math.abs(fromC.y - toC.y) > 10;
+            const bidirectional = pairSet.has(`${transition.to}->${transition.from}`);
+            let start;
+            let end;
+            let ctrl;
+            if (isDiagonal && confusion) {
+                const conf = confusion.bounds;
+                const fromLeft = fromC.x < toC.x;
+                const fromTop = fromC.y < toC.y;
+                const padX = 26;
+                const padY = 24;
+                if (fromLeft && fromTop) {
+                    // complex -> clear: sweep cleanly around the upper-right of confusion
+                    start = { x: from.bounds.x + from.bounds.width, y: conf.y - padY };
+                    end = { x: conf.x + conf.width + padX, y: to.bounds.y - 3 };
+                    ctrl = { x: end.x, y: start.y };
+                }
+                else if (!fromLeft && !fromTop) {
+                    // clear -> complex: sweep around the lower-left of confusion
+                    start = { x: from.bounds.x, y: conf.y + conf.height + padY };
+                    end = { x: conf.x - padX, y: to.bounds.y + to.bounds.height + 3 };
+                    ctrl = { x: end.x, y: start.y };
+                }
+                else if (fromLeft && !fromTop) {
+                    // chaotic -> complicated: sweep around the upper-left of confusion
+                    start = { x: conf.x - padX, y: from.bounds.y };
+                    end = { x: to.bounds.x - 3, y: conf.y - padY };
+                    ctrl = { x: start.x, y: end.y };
+                }
+                else {
+                    // complicated -> chaotic: sweep around the lower-right of confusion
+                    start = { x: conf.x + conf.width + padX, y: from.bounds.y + from.bounds.height };
+                    end = { x: to.bounds.x + to.bounds.width + 3, y: conf.y + conf.height + padY };
+                    ctrl = { x: start.x, y: end.y };
+                }
+            }
+            else if (from.id === 'confusion' || to.id === 'confusion') {
+                const other = from.id === 'confusion' ? to : from;
+                const confDomain = from.id === 'confusion' ? from : to;
+                const confC = centerOf(confDomain.bounds);
+                const otherC = centerOf(other.bounds);
+                const items = domainItemBoxes.get(other.id) ?? [];
+                const maxItemBottom = items.reduce((m, b) => Math.max(m, b.y + b.height), other.bounds.y + 42);
+                const verticalBias = confC.y > otherC.y
+                    ? Math.min(other.bounds.y + other.bounds.height - 16, Math.max(maxItemBottom + 20, otherC.y + 52))
+                    : Math.min(other.bounds.y + other.bounds.height - 16, Math.max(maxItemBottom + 18, otherC.y + 42));
+                const anchor = {
+                    x: otherC.x + (confC.x > otherC.x ? other.bounds.width * 0.14 : -other.bounds.width * 0.14),
+                    y: verticalBias,
+                };
+                const confPort = clipBoundary(confDomain, anchor, 3);
+                if (from.id === 'confusion') {
+                    start = confPort;
+                    end = anchor;
+                }
+                else {
+                    start = anchor;
+                    end = confPort;
+                }
+            }
+            else {
+                start = clipBoundary(from, toC, 2);
+                end = clipBoundary(to, fromC, 4);
+                if (bidirectional) {
+                    const dx = end.x - start.x;
+                    const dy = end.y - start.y;
+                    const len = Math.hypot(dx, dy) || 1;
+                    ctrl = {
+                        x: (start.x + end.x) / 2 - (dy / len) * 20,
+                        y: (start.y + end.y) / 2 + (dx / len) * 20,
+                    };
+                }
+            }
+            const line = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+            line.classList.add('cynefin-transition');
+            line.setAttribute('d', ctrl
+                ? `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${ctrl.x.toFixed(1)} ${ctrl.y.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}`
+                : `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} L ${end.x.toFixed(1)} ${end.y.toFixed(1)}`);
+            line.setAttribute('fill', 'none');
+            line.setAttribute('stroke', this.theme.colors.edgeStroke);
+            line.setAttribute('stroke-opacity', '.78');
+            line.setAttribute('stroke-width', '1.6');
+            line.setAttribute('marker-end', 'url(#cynefin-arrow)');
+            transitionLayer.appendChild(line);
+            const samples = [];
+            for (let step = 1; step < 20; step += 1) {
+                const t = step / 20;
+                samples.push(ctrl
+                    ? evalQuad(start, ctrl, end, t)
+                    : { x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t });
+            }
+            routes.push({ transition, from, to, isDiagonal, start, end, ctrl, samples });
+        }
+        for (let routeIndex = 0; routeIndex < routes.length; routeIndex += 1) {
+            const { transition, from, to, isDiagonal, start, end, ctrl } = routes[routeIndex];
+            if (transition.label) {
+                const labelLines = transition.label.split('\n');
+                const textW = Math.max(...labelLines.map(l => this.measureText(l, labelSize) * 1.08));
+                const pillW = Math.ceil(textW + 14);
+                const pillH = Math.ceil(labelLines.length * (labelSize + 3) + 7);
+                const obstacles = [
+                    ...itemObstacles,
+                    ...titleObstacles,
+                    ...(confusion && from.id !== 'confusion' && to.id !== 'confusion' ? [confusion.bounds] : []),
+                ];
+                const sampleAt = (t) => {
+                    if (ctrl) {
+                        const pt = evalQuad(start, ctrl, end, t);
+                        const tan = evalQuadTangent(start, ctrl, end, t);
+                        return { pt, normal: { x: -tan.y, y: tan.x } };
+                    }
+                    const pt = { x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t };
+                    const dx = end.x - start.x, dy = end.y - start.y;
+                    const len = Math.hypot(dx, dy) || 1;
+                    return { pt, normal: { x: -dy / len, y: dx / len } };
+                };
+                const foreignSamples = [];
+                for (let otherIndex = 0; otherIndex < routes.length; otherIndex += 1) {
+                    if (otherIndex !== routeIndex)
+                        foreignSamples.push(...routes[otherIndex].samples);
+                }
+                const candidates = [];
+                const isConfusionLink = from.id === 'confusion' || to.id === 'confusion';
+                const tList = isDiagonal
+                    ? [0.64, 0.36, 0.74, 0.26, 0.56, 0.44, 0.5]
+                    : isConfusionLink
+                        ? [0.66, 0.78, 0.54, 0.42, 0.86]
+                        : [0.5, 0.4, 0.6, 0.3, 0.7];
+                const offsets = [0, -16, 16, -28, 28, -42, 42, -56, 56];
+                for (const t of tList) {
+                    const { pt, normal } = sampleAt(t);
+                    for (const off of offsets) {
+                        const cx = Math.min(layout.dimensions.width - pillW / 2 - 8, Math.max(pillW / 2 + 8, pt.x + normal.x * off));
+                        const cy = Math.min(layout.dimensions.height - pillH / 2 - 8, Math.max(pillH / 2 + 8, pt.y + normal.y * off));
+                        const b = { x: cx - pillW / 2, y: cy - pillH / 2, width: pillW, height: pillH };
+                        let overlapArea = 0;
+                        for (const obs of obstacles) {
+                            if (!overlapsBox(b, obs, 3))
+                                continue;
+                            const ox = Math.max(0, Math.min(b.x + b.width + 3, obs.x + obs.width) - Math.max(b.x - 3, obs.x));
+                            const oy = Math.max(0, Math.min(b.y + b.height + 3, obs.y + obs.height) - Math.max(b.y - 3, obs.y));
+                            overlapArea += ox * oy;
+                        }
+                        for (const placed of placedLabels) {
+                            if (!overlapsBox(b, placed, 10))
+                                continue;
+                            const ox = Math.max(0, Math.min(b.x + b.width + 10, placed.x + placed.width) - Math.max(b.x - 10, placed.x));
+                            const oy = Math.max(0, Math.min(b.y + b.height + 10, placed.y + placed.height) - Math.max(b.y - 10, placed.y));
+                            overlapArea += ox * oy * 1.5;
+                        }
+                        let foreignCurveHits = 0;
+                        for (const fp of foreignSamples) {
+                            if (fp.x >= b.x - 3 && fp.x <= b.x + b.width + 3 && fp.y >= b.y - 3 && fp.y <= b.y + b.height + 3) {
+                                foreignCurveHits += 1;
+                            }
+                        }
+                        const penalty = overlapArea * 100 + foreignCurveHits * 650 + Math.abs(off) * 0.6 + Math.abs(t - 0.5) * 18;
+                        candidates.push({ center: { x: cx, y: cy }, box: b, penalty });
+                    }
+                }
+                candidates.sort((a, b) => a.penalty - b.penalty);
+                const chosen = candidates[0];
+                placedLabels.push(chosen.box);
+                const bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+                bg.classList.add('cynefin-transition-label-bg');
+                bg.setAttribute('x', String(chosen.box.x));
+                bg.setAttribute('y', String(chosen.box.y));
+                bg.setAttribute('width', String(chosen.box.width));
+                bg.setAttribute('height', String(chosen.box.height));
+                bg.setAttribute('rx', '6');
+                bg.setAttribute('fill', this.theme.colors.background);
+                bg.setAttribute('fill-opacity', '0.94');
+                bg.setAttribute('stroke', this.theme.colors.subgraphStroke);
+                bg.setAttribute('stroke-opacity', '0.55');
+                bg.setAttribute('stroke-width', '1');
+                transitionLayer.appendChild(bg);
+                text(transition.label, chosen.center.x, chosen.center.y + labelSize * 0.35, 'cynefin-transition-label', labelSize, '500', transitionLayer);
             }
         }
         if (chart.title)
@@ -5839,7 +8902,35 @@ class SVGRenderer {
             text.setAttribute('font-size', String(Math.max(10, this.theme.fontSize - 2)));
             group.appendChild(text);
         }
-        const componentMap = new Map(chart.components.map(component => [component.id, component]));
+        const fontSize = Math.max(10, this.theme.fontSize - 1);
+        const widths = new Map();
+        const measure = (label) => {
+            if (!widths.has(label)) {
+                const units = Array.from(label).reduce((sum, ch) => {
+                    if (/\p{Mark}|\u200d/u.test(ch))
+                        return sum;
+                    return sum + (/\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}|\p{Extended_Pictographic}/u.test(ch)
+                        ? 1 : /\s/u.test(ch) ? .35 : .62);
+                }, 0);
+                widths.set(label, Math.max(units * fontSize, this.measureText(label, fontSize, 600) * 1.04));
+            }
+            return widths.get(label);
+        };
+        const painted = chart.components.map(component => this.fitWardleyCaption(component, chart.components, layout.dimensions, fontSize, measure));
+        const componentMap = new Map(painted.map(component => [component.id, component]));
+        const componentBounds = (c) => ({
+            x: c.center.x - c.width / 2, y: c.center.y - c.height / 2, width: c.width, height: c.height,
+        });
+        const offsetCaptions = painted.flatMap(component => {
+            const offset = component.label_offset;
+            if (!offset)
+                return [];
+            const rows = component.caption.split('\n');
+            return [{ component,
+                    ...wardleyOffsetCaption(component.center, offset, Math.max(...rows.map(measure)), rows.length, fontSize) }];
+        });
+        const captionExtents = offsetCaptions.map(c => c.bounds);
+        const noteProtected = [];
         const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
         const marker = document.createElementNS('http://www.w3.org/2000/svg', 'marker');
         marker.setAttribute('id', 'wardley-arrow');
@@ -5855,14 +8946,39 @@ class SVGRenderer {
         marker.appendChild(markerPath);
         defs.appendChild(marker);
         group.appendChild(defs);
-        for (const dependency of chart.dependencies) {
+        const links = chart.dependencies.flatMap((dependency, index) => {
             const from = componentMap.get(dependency.from);
             const to = componentMap.get(dependency.to);
             if (!from || !to)
-                continue;
-            const source = this.wardleyBoundary(from, to.center);
-            const target = this.wardleyBoundary(to, from.center);
-            const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+                return [];
+            const ports = { from: this.wardleyBoundary(from, to.center), to: this.wardleyBoundary(to, from.center) };
+            const compact = dependency.kind === 'bidirectional_flow' && compactWardleyDualArrows(ports, { from: from.center, to: to.center });
+            return [{ dependency, index, ...ports, compact }];
+        });
+        if (links.some(link => link.compact)) {
+            const compact = document.createElementNS(SVG_NS, 'marker');
+            compact.setAttribute('id', 'wardley-arrow-compact');
+            compact.setAttribute('viewBox', '0 0 6.2 9');
+            compact.setAttribute('markerUnits', 'userSpaceOnUse');
+            compact.setAttribute('markerWidth', '6.2');
+            compact.setAttribute('markerHeight', '9');
+            compact.setAttribute('refX', '5.2');
+            compact.setAttribute('refY', '4.5');
+            compact.setAttribute('orient', 'auto-start-reverse');
+            const chevron = document.createElementNS(SVG_NS, 'path');
+            chevron.setAttribute('d', 'M .7 1.15 L 4.73 4.5 L .7 7.85');
+            chevron.setAttribute('fill', 'none');
+            chevron.setAttribute('stroke', this.theme.colors.edgeStroke);
+            chevron.setAttribute('stroke-width', '1.25');
+            chevron.setAttribute('stroke-linecap', 'round');
+            chevron.setAttribute('stroke-linejoin', 'round');
+            compact.appendChild(chevron);
+            defs.appendChild(compact);
+        }
+        const labelItems = [];
+        for (const link of links) {
+            const { dependency: { kind, label }, from: source, to: target } = link;
+            const line = document.createElementNS(SVG_NS, 'line');
             line.classList.add('wardley-dependency');
             line.setAttribute('x1', String(source.x));
             line.setAttribute('y1', String(source.y));
@@ -5870,15 +8986,93 @@ class SVGRenderer {
             line.setAttribute('y2', String(target.y));
             line.setAttribute('stroke', this.theme.colors.edgeStroke);
             line.setAttribute('stroke-width', '1.5');
-            line.setAttribute('marker-end', 'url(#wardley-arrow)');
+            const markerRef = link.compact ? 'url(#wardley-arrow-compact)' : 'url(#wardley-arrow)';
+            if (!kind || kind === 'flow' || kind === 'bidirectional_flow')
+                line.setAttribute('marker-end', markerRef);
+            if (kind === 'reverse_flow' || kind === 'bidirectional_flow')
+                line.setAttribute('marker-start', markerRef);
+            if (kind === 'dashed')
+                line.setAttribute('stroke-dasharray', '6 6');
+            if (kind) {
+                line.dataset.wardleyKind = kind;
+                line.dataset.wardleyFrom = link.dependency.from;
+                line.dataset.wardleyTo = link.dependency.to;
+            }
+            if (label) {
+                line.dataset.wardleyLink = String(link.index);
+                const title = document.createElementNS(SVG_NS, 'title');
+                title.textContent = label;
+                line.appendChild(title);
+                labelItems.push({ link, line });
+            }
             group.appendChild(line);
         }
-        for (const component of chart.components) {
+        if (labelItems.length) {
+            const obstacles = painted.flatMap(c => {
+                const body = componentBounds(c);
+                if (!c.anchor || c.label_offset)
+                    return [body];
+                const w = measure(c.caption);
+                return [body, { x: c.center.x - w / 2, y: c.center.y - fontSize - 13, width: w, height: fontSize + 4 }];
+            });
+            obstacles.push(...offsetCaptions.map(c => c.bounds));
+            const labelSize = Math.max(10, fontSize - 1), rowHeight = labelSize * 1.2;
+            for (const { link, line } of labelItems) {
+                const label = link.dependency.label;
+                const budget = Math.min(168, Math.max(96, Math.hypot(link.to.x - link.from.x, link.to.y - link.from.y) * .7));
+                const rows = wrapGraphemeCaption(label, budget, measure);
+                const width = Math.ceil(Math.max(...rows.map(measure))) + 12;
+                const height = Math.ceil(rows.length * rowHeight) + 6;
+                const position = rows.length <= 4
+                    ? placeWardleyLinkLabel(link, { width, height }, chart.plot, obstacles, links.filter(other => other !== link)) : undefined;
+                line.dataset.wardleyLabelPlacement = position ? 'visible' : 'title-only';
+                if (!position)
+                    continue;
+                const item = document.createElementNS(SVG_NS, 'g');
+                item.classList.add('wardley-link-label');
+                item.dataset.wardleyLabelFor = String(link.index);
+                const { bounds, leader } = position;
+                if (leader) {
+                    const guide = document.createElementNS(SVG_NS, 'line');
+                    guide.classList.add('wardley-link-label-leader');
+                    guide.setAttribute('x1', String(leader.from.x));
+                    guide.setAttribute('y1', String(leader.from.y));
+                    guide.setAttribute('x2', String(leader.to.x));
+                    guide.setAttribute('y2', String(leader.to.y));
+                    guide.setAttribute('stroke', this.theme.colors.edgeStroke);
+                    guide.setAttribute('stroke-opacity', '.65');
+                    item.appendChild(guide);
+                }
+                const background = document.createElementNS(SVG_NS, 'rect');
+                background.classList.add('wardley-link-label-box');
+                background.setAttribute('x', String(bounds.x));
+                background.setAttribute('y', String(bounds.y));
+                background.setAttribute('width', String(bounds.width));
+                background.setAttribute('height', String(bounds.height));
+                background.setAttribute('rx', '4');
+                background.setAttribute('fill', this.theme.colors.nodeFill);
+                item.appendChild(background);
+                const ink = document.createElementNS(SVG_NS, 'text');
+                ink.setAttribute('fill', this.theme.colors.nodeText);
+                ink.setAttribute('text-anchor', 'middle');
+                ink.setAttribute('font-family', this.theme.fontFamily);
+                ink.setAttribute('font-weight', '500');
+                this.paintLabelLines(ink, rows.join('\n'), { x: bounds.x + width / 2, y: bounds.y + labelSize + 2 }, labelSize);
+                item.appendChild(ink);
+                group.appendChild(item);
+                obstacles.push(bounds);
+                if (chart.notes?.length)
+                    noteProtected.push(bounds);
+            }
+        }
+        for (const component of painted) {
             const item = document.createElementNS('http://www.w3.org/2000/svg', 'g');
             item.classList.add(component.anchor ? 'wardley-anchor' : 'wardley-component');
             const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
             title.textContent = component.label;
             item.appendChild(title);
+            if (component.truncated)
+                item.setAttribute('aria-label', component.label);
             if (component.anchor) {
                 const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
                 circle.setAttribute('cx', String(component.center.x));
@@ -5888,50 +9082,122 @@ class SVGRenderer {
                 item.appendChild(circle);
             }
             else {
-                const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-                rect.setAttribute('x', String(component.center.x - 48));
-                rect.setAttribute('y', String(component.center.y - 16));
-                rect.setAttribute('width', '96');
-                rect.setAttribute('height', '32');
+                const rect = document.createElementNS(SVG_NS, 'rect');
+                rect.setAttribute('x', String(component.center.x - component.width / 2));
+                rect.setAttribute('y', String(component.center.y - component.height / 2));
+                rect.setAttribute('width', String(component.width));
+                rect.setAttribute('height', String(component.height));
                 rect.setAttribute('rx', String(Math.min(this.theme.nodeBorderRadius, 8)));
                 rect.setAttribute('fill', this.theme.colors.nodeFill);
                 rect.setAttribute('stroke', this.theme.colors.nodeStroke);
                 rect.setAttribute('stroke-width', '1.5');
                 item.appendChild(rect);
+                if (component.label_offset && Math.hypot(component.label_offset.x, component.label_offset.y) > 12) {
+                    rect.setAttribute('fill-opacity', '.35');
+                    rect.setAttribute('stroke-opacity', '.66');
+                    const centerMark = document.createElementNS(SVG_NS, 'circle');
+                    centerMark.classList.add('wardley-offset-center-mark');
+                    centerMark.setAttribute('cx', String(component.center.x));
+                    centerMark.setAttribute('cy', String(component.center.y));
+                    centerMark.setAttribute('r', '2.6');
+                    centerMark.setAttribute('fill', this.theme.colors.nodeStroke);
+                    item.appendChild(centerMark);
+                }
             }
-            const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-            label.classList.add('wardley-component-label');
-            label.setAttribute('text-anchor', 'middle');
+            if (!component.label_offset) {
+                const label = document.createElementNS(SVG_NS, 'text');
+                label.classList.add('wardley-component-label');
+                label.setAttribute('text-anchor', 'middle');
+                label.setAttribute('fill', this.theme.colors.nodeText);
+                label.setAttribute('font-family', this.theme.fontFamily);
+                label.setAttribute('font-weight', component.anchor ? '700' : '600');
+                this.paintLabelLines(label, component.caption, { x: component.center.x, y: component.center.y + (component.anchor ? -13 : 5) }, fontSize);
+                item.appendChild(label);
+            }
+            group.appendChild(item);
+        }
+        for (const caption of offsetCaptions) {
+            const { component, location, bounds, align } = caption;
+            const item = document.createElementNS(SVG_NS, 'g');
+            item.classList.add('wardley-offset-caption');
+            item.dataset.wardleyCaptionFor = component.id;
+            const title = document.createElementNS(SVG_NS, 'title');
+            title.textContent = component.label;
+            item.appendChild(title);
+            const conflict = painted.some(other => other !== component && wardleyCaptionIntersects(componentBounds(other), bounds))
+                || offsetCaptions.some(other => other !== caption && wardleyCaptionIntersects(other.bounds, bounds));
+            if (conflict) {
+                item.dataset.wardleyOffsetOverlap = 'authored';
+                const desc = document.createElementNS(SVG_NS, 'desc');
+                desc.textContent = 'Authored caption overlaps other content; its location is retained.';
+                item.appendChild(desc);
+            }
+            const touch = { x: Math.min(bounds.x + bounds.width, Math.max(bounds.x, component.center.x)),
+                y: Math.min(bounds.y + bounds.height, Math.max(bounds.y, component.center.y)) };
+            const port = this.wardleyBoundary(component, touch);
+            const outside = !wardleyCaptionIntersects(componentBounds(component), bounds);
+            if (outside && Math.hypot(touch.x - port.x, touch.y - port.y) >= 5) {
+                const guide = document.createElementNS(SVG_NS, 'line');
+                guide.classList.add('wardley-offset-caption-leader');
+                guide.setAttribute('x1', String(port.x));
+                guide.setAttribute('y1', String(port.y));
+                guide.setAttribute('x2', String(touch.x));
+                guide.setAttribute('y2', String(touch.y));
+                guide.setAttribute('stroke', this.theme.colors.edgeStroke);
+                guide.setAttribute('stroke-opacity', '.58');
+                item.appendChild(guide);
+            }
+            const back = document.createElementNS(SVG_NS, 'rect');
+            back.classList.add('wardley-offset-caption-box');
+            back.setAttribute('x', String(bounds.x));
+            back.setAttribute('y', String(bounds.y));
+            back.setAttribute('width', String(bounds.width));
+            back.setAttribute('height', String(bounds.height));
+            back.setAttribute('rx', '4');
+            // A caption can intentionally touch a component. Preserve the outline under it.
+            back.setAttribute('fill', outside && !conflict ? this.theme.colors.nodeFill : 'none');
+            item.appendChild(back);
+            const label = document.createElementNS(SVG_NS, 'text');
+            label.classList.add('wardley-offset-caption-text');
+            label.setAttribute('text-anchor', align);
             label.setAttribute('fill', this.theme.colors.nodeText);
             label.setAttribute('font-family', this.theme.fontFamily);
             label.setAttribute('font-weight', component.anchor ? '700' : '600');
-            this.paintLabelLines(label, component.label, { x: component.center.x, y: component.center.y + (component.anchor ? -13 : 5) }, Math.max(10, this.theme.fontSize - 1));
+            this.paintLabelLines(label, component.caption, location, fontSize);
             item.appendChild(label);
             group.appendChild(item);
         }
-        // Hand-built layouts (tests, integrations) may omit the array.
         for (const evolution of chart.evolutions ?? []) {
-            const arrow = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-            arrow.classList.add('wardley-evolution');
-            arrow.setAttribute('x1', String(evolution.from.x));
-            arrow.setAttribute('y1', String(evolution.from.y));
-            arrow.setAttribute('x2', String(evolution.to.x));
-            arrow.setAttribute('y2', String(evolution.to.y));
-            arrow.setAttribute('stroke', this.theme.colors.edgeStroke);
-            arrow.setAttribute('stroke-width', '1.5');
-            arrow.setAttribute('stroke-dasharray', '6 5');
-            arrow.setAttribute('marker-end', 'url(#wardley-arrow)');
-            group.appendChild(arrow);
-            if (evolution.label) {
-                const evolutionLabel = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-                evolutionLabel.classList.add('wardley-evolution-label');
-                evolutionLabel.setAttribute('text-anchor', 'middle');
-                evolutionLabel.setAttribute('fill', this.theme.colors.nodeText);
-                evolutionLabel.setAttribute('font-family', this.theme.fontFamily);
-                evolutionLabel.setAttribute('font-style', 'italic');
-                this.paintLabelLines(evolutionLabel, evolution.label, { x: (evolution.from.x + evolution.to.x) / 2, y: evolution.from.y - 12 }, Math.max(10, this.theme.fontSize - 1));
-                group.appendChild(evolutionLabel);
+            let source = evolution.component === undefined ? undefined : componentMap.get(evolution.component);
+            // Older layout producers did not include an id. A shared coordinate is not an identity.
+            if (evolution.component === undefined) {
+                const matches = painted.filter(component => sameCoordinate(component.center.x, evolution.from.x) &&
+                    sameCoordinate(component.center.y, evolution.from.y));
+                if (matches.length === 1)
+                    source = matches[0];
             }
+            this.renderWardleyEvolution(group, chart.plot, evolution, source);
+        }
+        if (chart.notes?.length) {
+            noteProtected.push(...captionExtents);
+            for (const component of painted) {
+                noteProtected.push(componentBounds(component));
+                if (component.anchor && !component.label_offset) {
+                    const width = measure(component.caption);
+                    noteProtected.push({ x: component.center.x - width / 2, y: component.center.y - fontSize - 13, width, height: fontSize + 4 });
+                }
+            }
+            const auxiliaryLinks = Array.from(group.querySelectorAll('.wardley-evolution, .wardley-evolution-guide, .wardley-offset-caption-leader, .wardley-link-label-leader'), line => ({
+                from: { x: +line.getAttribute('x1'), y: +line.getAttribute('y1') },
+                to: { x: +line.getAttribute('x2'), y: +line.getAttribute('y2') },
+            }));
+            captionExtents.push(...this.renderWardleyNotes(group, chart.notes, chart.plot, layout.dimensions.height, noteProtected, [...links, ...auxiliaryLinks], fontSize, measure));
+        }
+        const viewport = wardleyCaptionViewport(layout.dimensions.width, layout.dimensions.height, captionExtents);
+        if (viewport.x || viewport.y || viewport.width !== layout.dimensions.width || viewport.height !== layout.dimensions.height) {
+            svg.setAttribute('viewBox', [viewport.x, viewport.y, viewport.width, viewport.height].join(' '));
+            svg.setAttribute('width', String(viewport.width));
+            svg.setAttribute('height', String(viewport.height));
         }
         if (chart.title) {
             const title = document.createElementNS('http://www.w3.org/2000/svg', 'text');
@@ -5944,6 +9210,209 @@ class SVGRenderer {
         }
         svg.appendChild(group);
     }
+    renderWardleyNotes(group, notes, plot, canvasHeight, protectedBounds, edges, fontSize, measure) {
+        const rows = notes.map(note => wrapGraphemeCaption(note.text, 214, measure).map(row => row.trimEnd()));
+        const sizes = notes.map(({ position }, i) => ({ position, width: Math.ceil(Math.max(30, ...rows[i].map(measure))) + 16,
+            height: Math.ceil(rows[i].length * fontSize * 1.2) + 10 }));
+        const placements = placeWardleyNotes(sizes, plot, protectedBounds, edges, canvasHeight);
+        const rect = (css, bounds) => {
+            const el = document.createElementNS(SVG_NS, 'rect');
+            el.classList.add(css);
+            el.setAttribute('x', String(bounds.x));
+            el.setAttribute('y', String(bounds.y));
+            el.setAttribute('width', String(bounds.width));
+            el.setAttribute('height', String(bounds.height));
+            el.setAttribute('rx', '4');
+            el.setAttribute('fill', this.theme.colors.nodeFill);
+            el.setAttribute('stroke', this.theme.colors.subgraphStroke);
+            el.setAttribute('stroke-opacity', '.72');
+            return el;
+        };
+        const ink = (css, text, point, size, weight) => {
+            const el = document.createElementNS(SVG_NS, 'text');
+            el.classList.add(css);
+            el.setAttribute('fill', this.theme.colors.nodeText);
+            el.setAttribute('font-family', this.theme.fontFamily);
+            el.setAttribute('font-weight', weight);
+            this.paintLabelLines(el, text, point, size, 'center');
+            return el;
+        };
+        const extents = [];
+        for (const [index, note] of notes.entries()) {
+            const { box, badge, guide } = placements[index], id = `N${index + 1}`;
+            const item = document.createElementNS(SVG_NS, 'g');
+            item.classList.add('wardley-note');
+            item.dataset.wardleyNote = String(index + 1);
+            item.dataset.wardleyNotePlacement = guide ? 'inline' : 'margin';
+            const title = document.createElementNS(SVG_NS, 'title');
+            title.textContent = note.text;
+            item.appendChild(title);
+            if (guide) {
+                const connector = this.createArrowLine(guide.from, guide.to);
+                connector.classList.add('wardley-note-guide');
+                connector.setAttribute('stroke-width', '1');
+                connector.setAttribute('stroke-opacity', '.65');
+                connector.setAttribute('stroke-dasharray', '2 3');
+                item.appendChild(connector);
+            }
+            const pin = document.createElementNS(SVG_NS, 'circle');
+            pin.classList.add('wardley-note-pin');
+            pin.setAttribute('cx', String(note.position.x));
+            pin.setAttribute('cy', String(note.position.y));
+            pin.setAttribute('r', '3');
+            pin.setAttribute('fill', this.theme.colors.edgeStroke);
+            pin.setAttribute('stroke', this.theme.colors.nodeFill);
+            pin.setAttribute('stroke-width', '1.25');
+            const pinBounds = { x: note.position.x - 4, y: note.position.y - 4, width: 8, height: 8 };
+            if (protectedBounds.some(b => wardleyCaptionIntersects(b, pinBounds)) || edges.some(e => wardleySegmentIntersects(e, pinBounds))) {
+                pin.setAttribute('opacity', '0');
+                item.dataset.wardleyPinOccluded = 'true';
+            }
+            item.appendChild(pin);
+            if (badge) {
+                item.appendChild(rect('wardley-note-pin-box', badge));
+                const ref = ink('wardley-note-pin-ref', id, { x: badge.x + badge.width / 2, y: badge.y + badge.height / 2 }, 9, '700');
+                ref.setAttribute('text-anchor', 'middle');
+                item.appendChild(ref);
+            }
+            const border = rect('wardley-note-box', box);
+            border.setAttribute('stroke-dasharray', '3 2');
+            item.appendChild(border);
+            let textX = box.x + 8;
+            if (!guide) {
+                const x = box.x + 8, y = box.y + box.height / 2;
+                item.appendChild(ink('wardley-note-box-ref', id, { x, y }, 10, '700'));
+                textX += Math.max(25, id.length * 7 + 3);
+                const coordinates = document.createElementNS(SVG_NS, 'desc');
+                const evolution = Number(((note.position.x - plot.x) / plot.width).toFixed(8));
+                const visibility = Number((1 - (note.position.y - plot.y) / plot.height).toFixed(8));
+                coordinates.textContent = `${id} · visibility ${visibility}, evolution ${evolution}`;
+                item.appendChild(coordinates);
+            }
+            item.appendChild(ink('wardley-note-text', rows[index].join('\n'), { x: textX, y: box.y + box.height / 2 }, fontSize, '500'));
+            group.appendChild(item);
+            extents.push(box);
+        }
+        return extents;
+    }
+    fitWardleyCaption(component, siblings, canvas, fontSize, measure) {
+        const { center: { x, y }, label, anchor } = component;
+        if (anchor)
+            return { ...component, width: 16, height: 16, caption: label, truncated: false };
+        // These are drawing limits, not layout: coordinates remain the authored data values.
+        const widthBudget = Math.min(204, Math.max(24, 2 * (Math.min(x, canvas.width - x) - 6)));
+        const heightBudget = Math.min(92, Math.max(24, 2 * (Math.min(y, canvas.height - y) - 6)));
+        const minWidth = Math.min(96, widthBudget);
+        const minHeight = Math.min(32, heightBudget);
+        // Three clear units per side are enough for an existing readable label.
+        // Do not wrap a fitting caption just because growth has no room for the preferred inset.
+        const fittingInset = 6;
+        const preferredInset = 16;
+        const logical = label.split('\n');
+        const widest = logical.reduce((max, row) => Math.max(max, measure(row)), 0);
+        if (widthBudget >= 96 && heightBudget >= 32 && logical.length === 1 && widest <= minWidth - fittingInset) {
+            return { ...component, width: 96, height: 32, caption: label, truncated: false };
+        }
+        let growthWidth = widthBudget;
+        let growthHeight = heightBudget;
+        for (const other of siblings) {
+            if (other.id === component.id)
+                continue;
+            const dx = Math.abs(x - other.center.x), dy = Math.abs(y - other.center.y);
+            // Equal positions are explicitly authored; never move points or pretend they are separate.
+            if (dx > 0 && dy < 40)
+                growthWidth = Math.min(growthWidth, Math.max(minWidth, dx - 12));
+            if (dy > 0 && dx < 56)
+                growthHeight = Math.min(growthHeight, Math.max(minHeight, dy - 8));
+        }
+        const width = widest <= minWidth - fittingInset ? minWidth : Math.min(growthWidth, Math.max(minWidth, Math.ceil(widest + preferredInset)));
+        const textBudget = width - (width === minWidth && widest <= minWidth - fittingInset ? fittingInset : preferredInset);
+        const wrapped = widest > textBudget ? wrapGraphemeCaption(label, textBudget, measure).map(row => row.trim()) : logical;
+        const rowHeight = fontSize * 1.2;
+        const rowLimit = Math.max(1, Math.floor((growthHeight - 14) / rowHeight));
+        const rows = wrapped.slice(0, rowLimit);
+        const truncated = wrapped.length > rowLimit;
+        if (truncated) {
+            const last = rows.at(-1) ?? '';
+            const segment = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : undefined;
+            const pieces = segment ? Array.from(segment.segment(last), part => part.segment) : [...last];
+            while (pieces.length && measure(pieces.join('').trimEnd() + '…') > textBudget)
+                pieces.pop();
+            rows[rows.length - 1] = pieces.join('').trimEnd() + '…';
+        }
+        const height = Math.min(growthHeight, Math.max(minHeight, Math.ceil(rows.length * rowHeight + 14)));
+        return { ...component, width, height, caption: rows.join('\n'), truncated };
+    }
+    renderWardleyEvolution(group, plot, evolution, source) {
+        const { from, to, label } = evolution;
+        const fontSize = Math.max(10, this.theme.fontSize - 1);
+        const direction = Math.sign(to.x - from.x);
+        const unchanged = sameCoordinate(from.x, to.x) && sameCoordinate(from.y, to.y);
+        const boundary = source ? this.wardleyBoundary(source, to) : from;
+        // The true target may lie inside the source. A secondary track keeps the
+        // x positions exact rather than clipping to a reversed or invented arrow.
+        const compact = !!source && (unchanged || direction * (to.x - boundary.x) < 10);
+        const track = document.createElementNS(SVG_NS, 'g');
+        track.classList.add('wardley-evolution-track');
+        if (source)
+            track.dataset.wardleyEvolutionSource = source.id;
+        const title = document.createElementNS(SVG_NS, 'title');
+        const percentage = (x) => Number(((x - plot.x) * 100 / plot.width).toFixed(8));
+        const transition = unchanged
+            ? 'evolution unchanged at ' + percentage(to.x) + '%'
+            : 'evolution ' + percentage(from.x) + '% → ' + percentage(to.x) + '%';
+        title.textContent = (source?.label ? source.label + ' · ' : '') + transition + (label ? ' · ' + label : '');
+        track.appendChild(title);
+        let start = boundary;
+        let target = to;
+        let side = 1;
+        if (compact && source) {
+            const halfHeight = source.height / 2;
+            const labelHalfHeight = label ? ((label.split('\n').length - 1) * fontSize * .6) : 0;
+            side = from.y + halfHeight + 36 + labelHalfHeight <= plot.y + plot.height ? 1 : -1;
+            // When an anchor uses the upper track, start outside its above-marker caption.
+            const upperGap = source.anchor ? 17 + fontSize * (1.1 + .6 * (source.label.split('\n').length - 1)) : halfHeight;
+            const edge = from.y + (side > 0 ? halfHeight : -upperGap);
+            const y = edge + side * 15;
+            start = { x: from.x, y };
+            target = { x: to.x, y };
+            const guide = this.createArrowLine({ x: from.x, y: edge }, start);
+            guide.setAttribute('class', 'wardley-evolution-guide');
+            guide.setAttribute('stroke-opacity', '.65');
+            guide.setAttribute('stroke-dasharray', '2 3');
+            track.appendChild(guide);
+        }
+        if (unchanged) {
+            const point = document.createElementNS(SVG_NS, 'circle');
+            point.classList.add('wardley-evolution-position');
+            point.setAttribute('cx', String(target.x));
+            point.setAttribute('cy', String(target.y));
+            point.setAttribute('r', '2.75');
+            point.setAttribute('fill', this.theme.colors.edgeStroke);
+            track.appendChild(point);
+        }
+        else {
+            const arrow = this.createArrowLine(start, target);
+            arrow.setAttribute('class', 'wardley-evolution');
+            arrow.setAttribute('stroke-dasharray', '6 5');
+            arrow.setAttribute('marker-end', 'url(#wardley-arrow)');
+            track.appendChild(arrow);
+        }
+        if (label) {
+            const caption = document.createElementNS(SVG_NS, 'text');
+            caption.classList.add('wardley-evolution-label');
+            caption.setAttribute('fill', this.theme.colors.nodeText);
+            caption.setAttribute('font-family', this.theme.fontFamily);
+            caption.setAttribute('font-style', 'italic');
+            const facingPlot = target.x < plot.x + 42 ? 1 : target.x > plot.x + plot.width - 42 ? -1 : direction || 1;
+            caption.setAttribute('text-anchor', compact ? (facingPlot > 0 ? 'start' : 'end') : 'middle');
+            const x = compact ? target.x + facingPlot * 7 : (start.x + target.x) / 2;
+            const y = target.y + (compact && side > 0 ? fontSize + 4 : -12);
+            this.paintLabelLines(caption, label, { x, y }, fontSize);
+            track.appendChild(caption);
+        }
+        group.appendChild(track);
+    }
     wardleyBoundary(component, toward) {
         const dx = toward.x - component.center.x;
         const dy = toward.y - component.center.y;
@@ -5953,7 +9422,7 @@ class SVGRenderer {
         if (component.anchor) {
             return { x: component.center.x + dx / distance * 8, y: component.center.y + dy / distance * 8 };
         }
-        const scale = 1 / Math.max(Math.abs(dx) / 48, Math.abs(dy) / 16);
+        const scale = 1 / Math.max(Math.abs(dx) / (component.width / 2), Math.abs(dy) / (component.height / 2));
         return { x: component.center.x + dx * scale, y: component.center.y + dy * scale };
     }
     renderSwimlanes(svg, layout) {
@@ -6212,51 +9681,338 @@ class SVGRenderer {
         text.setAttribute('text-anchor', 'middle');
         text.setAttribute('fill', fill);
         text.setAttribute('font-family', this.theme.fontFamily);
-        this.paintLabelLines(text, value, { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }, size, 'center');
+        const maxWidth = Math.max(40, bounds.width - 14);
+        const measure = (line) => Math.max(this.measureText(line, size), Array.from(line).length * size * 0.6) * 1.04;
+        const lines = value.split('\n').some(line => measure(line) > maxWidth)
+            ? wrapGraphemeCaption(value, maxWidth, measure)
+            : value.split('\n');
+        this.paintLabelLines(text, lines.join('\n'), { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }, size, 'center');
         group.appendChild(text);
     }
-    renderNode(node, milestone = false) {
+    fitC4NodeCaption(node, baseline) {
+        const margin = node.shape === 'Hexagon' ? Math.min(20, node.bounds.width * .09) : 8;
+        const width = Math.max(1, node.bounds.width - (node.shape === 'HorizontalCylinder'
+            ? node.bounds.width * .27 + 10
+            : margin * 2));
+        const height = Math.max(1, node.bounds.height - (node.shape === 'Cylinder' ? 28 : 12));
+        const preferred = this.theme.fontSize;
+        const minimum = Math.min(preferred, 9.5);
+        const tokens = (s) => s.match(/[A-Za-z0-9]+/g)?.join('|') ?? '';
+        const measured = (s, size) => {
+            const conservative = Array.from(s).reduce((sum, ch) => sum + (/\p{Script=Han}/u.test(ch) ? 1.02 : .62), 0) * size;
+            return Math.max(this.measureText(s, size) * 1.05, conservative);
+        };
+        const heightOf = (n, size) => ((n - 1) * 1.2 + 1.1) * size;
+        if (baseline.every(line => measured(line, preferred) <= width) && heightOf(baseline.length, preferred) <= height
+            && tokens(baseline.join(' ')) === tokens(node.label)) {
+            return { lines: baseline, size: preferred, clipped: false };
+        }
+        const reflow = (size) => {
+            const out = [];
+            for (const logical of node.label.split('\n')) {
+                const words = logical.match(/\s+|\p{Script=Han}|[^\s\p{Script=Han}]+/gu) ?? [];
+                let line = '', space = '';
+                for (const word of words) {
+                    if (!word.trim()) {
+                        if (line)
+                            space = ' ';
+                        continue;
+                    }
+                    if (measured(word, size) > width)
+                        return;
+                    const candidate = line + space + word;
+                    if (line && measured(candidate, size) > width) {
+                        out.push(line);
+                        line = word;
+                    }
+                    else
+                        line = candidate;
+                    space = '';
+                }
+                if (line)
+                    out.push(line);
+            }
+            return out;
+        };
+        for (let size = preferred; size >= minimum; size -= .5) {
+            const lines = reflow(size);
+            if (lines?.length && heightOf(lines.length, size) <= height)
+                return { lines, size, clipped: false };
+        }
+        // Keep a readable, bounded visual caption; the node title still exposes the complete original.
+        const lines = (reflow(minimum) ?? [node.label.split('\n')[0] ?? '']).slice(0, Math.max(1, Math.floor((height / minimum + .1) / 1.2)));
+        const last = Array.from(lines.pop() ?? '');
+        let lo = 0, hi = last.length + 1;
+        while (lo + 1 < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (measured(last.slice(0, mid).join('') + '…', minimum) <= width)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        if (heightOf(1, minimum) <= height && measured('…', minimum) <= width)
+            lines.push(last.slice(0, lo).join('') + '…');
+        return { lines, size: minimum, clipped: true };
+    }
+    /** Fit within the outer ring so the node bounds and routing ports stay fixed. */
+    fitDoubleCircleCaption(node, value) {
+        const diameter = Math.min(node.bounds.width, node.bounds.height);
+        const base = diameter * .3;
+        const outer = diameter / 2;
+        const strokeWidth = Number.parseFloat(node.style?.stroke_width ?? '1.5');
+        const stroke = Number.isFinite(strokeWidth) ? Math.max(0, strokeWidth) : 1.5;
+        const maxRadius = Math.max(base, outer - Math.max(6, stroke + 4, outer * .12));
+        const margin = 5.5 + stroke / 2;
+        const preferred = this.theme.fontSize;
+        const minimum = Math.min(preferred, 12);
+        const baseline = value.split('\n');
+        const width = (text, size) => {
+            const glyphUnits = Array.from(text).reduce((sum, ch) => {
+                if (/\p{Mark}|\u200d/u.test(ch))
+                    return sum;
+                if (/\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}|\p{Extended_Pictographic}/u.test(ch))
+                    return sum + 1.07;
+                return sum + (/\s/u.test(ch) ? .35 : .65);
+            }, 0);
+            return Math.max(glyphUnits * size, this.measureText(text, size) * 1.07);
+        };
+        const reach = (lines, size) => Math.max(...lines.map((line, index) => {
+            const offset = Math.abs(index - (lines.length - 1) / 2) * size * 1.2;
+            return Math.hypot(width(line, size) / 2, offset + size * .76) + margin;
+        }));
+        const fitted = (lines, size, needed) => ({
+            value: lines.join('\n'), size, radius: Math.min(maxRadius, Math.max(base, Math.ceil(needed * 4) / 4)),
+        });
+        const radius = reach(baseline, preferred);
+        if (radius <= base)
+            return { value, size: preferred, radius: base };
+        if (radius <= maxRadius)
+            return fitted(baseline, preferred, radius);
+        // Match each wrapped line to its actual circle chord: the center has
+        // room for longer text than the top and bottom of a tall caption.
+        const chordFor = (index, rows, size) => {
+            const y = Math.abs(index - (rows - 1) / 2) * size * 1.2 + size * .76;
+            return 2 * Math.sqrt(Math.max(0, (maxRadius - margin) ** 2 - y ** 2));
+        };
+        const segmenter = typeof Intl.Segmenter === 'function'
+            ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : undefined;
+        const segments = baseline.map(line => segmenter
+            ? Array.from(segmenter.segment(line), part => part.segment) : [...line]);
+        const reflow = (rows, size, measure) => {
+            const chords = Array.from({ length: rows }, (_, row) => chordFor(row, rows, size));
+            if (chords[0] < size * .5)
+                return;
+            const dead = new Set();
+            const walk = (row, line, start) => {
+                if (line === segments.length)
+                    return row === rows ? [] : undefined;
+                if (rows - row < segments.length - line)
+                    return;
+                const key = [row, line, start].join(':');
+                if (dead.has(key))
+                    return;
+                const parts = segments[line];
+                if (!parts.length) {
+                    const rest = walk(row + 1, line + 1, 0);
+                    if (rest)
+                        return ['', ...rest];
+                }
+                else {
+                    let value = '';
+                    const chunks = [];
+                    for (let end = start; end < parts.length; end++) {
+                        value += parts[end];
+                        if (measure(value) > chords[row])
+                            break;
+                        const wordBreak = end === parts.length - 1 || /\s|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|\p{Punctuation}/u.test(parts[end]);
+                        chunks.push({ value, end: end + 1, wordBreak });
+                    }
+                    chunks.reverse().sort((a, b) => Number(b.wordBreak) - Number(a.wordBreak));
+                    for (const chunk of chunks) {
+                        const rest = chunk.end === parts.length
+                            ? walk(row + 1, line + 1, 0) : walk(row + 1, line, chunk.end);
+                        if (rest)
+                            return [chunk.value, ...rest];
+                    }
+                }
+                dead.add(key);
+                return;
+            };
+            return walk(0, 0, 0);
+        };
+        for (let size = preferred; size >= minimum; size -= .5) {
+            const cache = new Map();
+            const measure = (text) => {
+                const previous = cache.get(text);
+                if (previous !== undefined)
+                    return previous;
+                const w = width(text, size);
+                cache.set(text, w);
+                return w;
+            };
+            for (let rows = baseline.length; rows <= 20; rows++) {
+                if (chordFor(0, rows, size) < size * .5)
+                    break;
+                const lines = reflow(rows, size, measure);
+                if (!lines)
+                    continue;
+                const need = reach(lines, size);
+                if (need <= maxRadius)
+                    return fitted(lines, size, need);
+            }
+        }
+        // If a custom font or caption exceeds the bounded layout, show a safe
+        // excerpt plus an ellipsis rather than drawing text through either ring.
+        for (let rows = 12; rows >= 1; rows--) {
+            const chord = chordFor(0, rows, minimum);
+            if (chord < minimum)
+                continue;
+            const source = wrapGraphemeCaption(value, chord, line => width(line, minimum));
+            const snippet = source.slice(0, rows);
+            const last = snippet.pop() ?? '';
+            snippet.push(wrapGraphemeCaption(last + '…', chord, line => width(line, minimum))[0].replace(/…$/u, '') + '…');
+            const need = reach(snippet, minimum);
+            if (need <= maxRadius)
+                return { ...fitted(snippet, minimum, need), shortened: true };
+        }
+        return { value: '', size: minimum, radius: base, shortened: true };
+    }
+    renderNode(node, milestone = false, c4 = false, requirement = false, usecase = false, flowchart = false) {
         const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
         g.classList.add('node');
         g.setAttribute('id', `node-${node.id}`);
+        if (usecase)
+            g.setAttribute('data-usecase-role', node.shape === 'UsecaseActor' ? 'actor'
+                : node.shape === 'UsecaseEllipse' ? 'case-ellipse' : 'case-rectangle');
+        const adornment = usecase ? node.usecase : undefined;
+        if (adornment) {
+            const actor = node.shape === 'UsecaseActor';
+            if (actor)
+                g.setAttribute('data-usecase-variant', adornment.hollow ? 'hollow' : 'normal');
+            const name = [node.label.replace(/\s+/g, ' '),
+                adornment.hollow ? 'hollow actor' : actor ? 'actor' : 'use case',
+                adornment.business ? 'business' : '', adornment.stereotype ? '«' + adornment.stereotype + '»' : ''];
+            g.setAttribute('role', 'img');
+            g.setAttribute('aria-label', name.filter(Boolean).join(', '));
+        }
         const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
         title.textContent = node.label;
         g.appendChild(title);
         const shape = this.createNodeShape(node);
-        shape.setAttribute('fill', isSafeColorValue(node.style?.fill) ? node.style.fill : this.theme.colors.nodeFill);
+        const textOnly = node.shape === 'TextBlock';
+        const uncaptionedSymbol = (node.shape === 'Circle' || node.shape === 'DoubleCircle' || node.shape === 'Bar')
+            && !node.label.trim() && !node.icon;
+        const glyphFill = node.shape === 'FilledJunction' || (uncaptionedSymbol && (node.shape === 'Circle' || node.shape === 'Bar'))
+            ? this.theme.colors.nodeStroke
+            : node.shape === 'SmallStart' || node.shape === 'FlowForkJoin' ? this.theme.colors.edgeStroke : undefined;
+        shape.setAttribute('fill', isSafeColorValue(node.style?.fill) ? node.style.fill : textOnly ? 'none' : glyphFill ?? this.theme.colors.nodeFill);
         shape.setAttribute('stroke', isSafeColorValue(node.style?.stroke) ? node.style.stroke : this.theme.colors.nodeStroke);
-        shape.setAttribute('stroke-width', node.style?.stroke_width ?? '1.5');
+        shape.setAttribute('stroke-width', node.style?.stroke_width ?? (textOnly ? '0' : '1.5'));
         if (node.style?.stroke_dasharray)
             shape.setAttribute('stroke-dasharray', node.style.stroke_dasharray);
+        if (uncaptionedSymbol && node.shape === 'DoubleCircle') {
+            const inner = shape.querySelector('circle:nth-child(2)');
+            inner?.setAttribute('fill', this.theme.colors.nodeStroke);
+            inner?.setAttribute('stroke', 'none');
+        }
         g.appendChild(shape);
+        if (adornment?.business && node.shape === 'UsecaseEllipse') {
+            // A chord near the right shoulder, clear of the label track.
+            const a = .82, b = .96, r = node.bounds.width / 2, h = node.bounds.height / 2;
+            const point = (ratio, sign) => ({
+                x: node.center.x + r * ratio,
+                y: node.center.y + sign * h * Math.sqrt(1 - ratio * ratio) * .96,
+            });
+            g.appendChild(this.usecaseSlash(point(a, 1), point(b, -1)));
+        }
+        // Like the source glyphs, keep the annotation off the painted symbol.
+        // The source and the SVG title still carry it through export.
+        if (shape.hasAttribute('data-flow-symbol') || node.shape === 'CollateHourglass' || uncaptionedSymbol) {
+            g.setAttribute('role', 'img');
+            g.setAttribute('aria-label', node.label || node.id);
+            return g;
+        }
         const labelLines = node.label_lines?.length ? node.label_lines : [node.label];
-        const fill = isSafeColorValue(node.style?.color) ? node.style.color : this.theme.colors.nodeText;
+        const explicitColor = node.style?.color;
+        const customFill = node.style?.fill;
+        const fill = isSafeColorValue(explicitColor) ? explicitColor
+            : requirement && isHexColor(customFill) ? contrastInk(customFill, Math.sqrt(1.05 * .05) - .05)
+                : this.theme.colors.nodeText;
         if (node.icon)
             g.appendChild(this.createIconTile(node.icon));
         // The icon token, when a label carries one, starts the first line. It is
         // read from that line whatever follows it: with a line break after it the
         // label used to skip this branch and paint the raw token as text. A node
         // that already has a layout icon keeps its label as plain text.
-        const fontAwesomeLabel = node.icon ? undefined : parseFontAwesomeLabel(labelLines[0] ?? '');
+        const fontAwesomeLabel = node.icon || c4 ? undefined : parseFontAwesomeLabel(labelLines[0] ?? '');
+        const titleLabel = fontAwesomeLabel
+            ? ([fontAwesomeLabel.text, ...labelLines.slice(1)].filter(Boolean).join('\n') || fontAwesomeLabel.name)
+            : labelLines.map(stripUnknownFontAwesomeToken).join('\n');
+        if (titleLabel !== labelLines.join('\n'))
+            title.textContent = titleLabel;
+        const frame = frameDecoration(node.shape, node.bounds);
+        const framedCenter = isPaperShape(node.shape) ? paperCaption(node.bounds, node.shape)
+            : isDeviceShape(node.shape) ? deviceCaption(node.bounds, node.shape, node.center)
+                : frame ? { x: node.center.x + frame.dx, y: node.center.y + frame.dy }
+                    : braceCaption(node.shape, workshopCaption(node.bounds, node.shape, node.center));
         if (fontAwesomeLabel) {
-            this.appendFontAwesomeLabel(g, fontAwesomeLabel, labelLines.slice(1), node.center, fill);
+            this.appendFontAwesomeLabel(g, fontAwesomeLabel, labelLines.slice(1), framedCenter, fill);
         }
         else {
             const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
             text.setAttribute('text-anchor', 'middle');
             text.setAttribute('fill', fill);
             text.setAttribute('font-family', this.theme.fontFamily);
+            const weight = node.style?.font_weight;
+            if (requirement && (weight === 'normal' || weight === 'bold'))
+                text.setAttribute('font-weight', weight);
             // A layout icon sits above the caption, which is centered in the room
             // between the tile and the node edge.
             if (milestone)
                 text.setAttribute('text-anchor', 'start');
-            const captionCenter = milestone ? { x: node.bounds.x + node.bounds.width + 10, y: node.center.y } : node.icon
-                ? {
-                    x: node.center.x,
-                    y: (node.icon.bounds.y + node.icon.bounds.height + node.bounds.y + node.bounds.height) / 2,
+            const captionCenter = node.shape === 'UsecaseActor'
+                ? { x: node.center.x, y: node.bounds.y + (45 + node.bounds.height) / 2 }
+                : milestone ? { x: node.bounds.x + node.bounds.width + 10, y: node.center.y } : node.icon
+                    ? {
+                        x: node.center.x,
+                        y: (node.icon.bounds.y + node.icon.bounds.height + node.bounds.y + node.bounds.height) / 2,
+                    }
+                    : node.shape === 'LeftNotchedRectangle'
+                        ? { ...node.center, x: node.center.x + leftNotchDepth(node.bounds) / 2 }
+                        : c4 && node.shape === 'HorizontalCylinder'
+                            ? { ...node.center, x: node.center.x + node.bounds.width * .045 }
+                            : framedCenter;
+            if (c4 && !node.icon) {
+                const fitted = this.fitC4NodeCaption(node, labelLines);
+                if (fitted.clipped)
+                    g.setAttribute('data-c4-node-caption-shortened', '');
+                this.paintLabelLines(text, fitted.lines.join('\n'), captionCenter, fitted.size, 'center');
+            }
+            else {
+                const value = labelLines.map(stripUnknownFontAwesomeToken).join('\n');
+                const stereo = adornment?.stereotype_lines;
+                if (stereo?.length) {
+                    const font = this.theme.fontSize;
+                    const stereoSize = Math.max(9, font - 2);
+                    const meta = text.cloneNode(false);
+                    meta.setAttribute('data-usecase-stereotype', '');
+                    const mainHeight = labelLines.length * 1.2 * font;
+                    const metaHeight = stereo.length * 1.2 * stereoSize;
+                    this.paintLabelLines(meta, stereo.join('\n'), { ...captionCenter, y: captionCenter.y - (mainHeight + 3) / 2 }, stereoSize, 'center');
+                    this.paintLabelLines(text, value, { ...captionCenter, y: captionCenter.y + (metaHeight + 3) / 2 }, font, 'center');
+                    g.appendChild(meta);
                 }
-                : node.center;
-            this.paintLabelLines(text, labelLines.map(stripUnknownFontAwesomeToken).join('\n'), captionCenter, this.theme.fontSize, 'center');
+                else if (flowchart && node.shape === 'DoubleCircle' && !node.icon) {
+                    const fitted = this.fitDoubleCircleCaption(node, value);
+                    shape.querySelector('circle:nth-child(2)')?.setAttribute('r', String(fitted.radius));
+                    if (fitted.shortened)
+                        g.setAttribute('data-double-circle-caption-shortened', '');
+                    this.paintLabelLines(text, fitted.value, captionCenter, fitted.size, 'center');
+                }
+                else {
+                    this.paintLabelLines(text, value, captionCenter, this.theme.fontSize, 'center');
+                }
+            }
             g.appendChild(text);
         }
         return g;
@@ -6338,15 +10094,15 @@ class SVGRenderer {
      * Draw a `fa:fa-name` label: the glyph, its text on the same line, and the
      * lines after it stacked below and centered on the anchor.
      */
-    appendFontAwesomeLabel(group, label, linesBelow, center, fill) {
-        const iconSize = this.theme.fontSize;
+    appendFontAwesomeLabel(group, label, linesBelow, center, fill, fontSize = this.theme.fontSize) {
+        const iconSize = fontSize;
         const gap = label.text ? 4 : 0;
-        const textWidth = label.text ? this.measureText(label.text, this.theme.fontSize) : 0;
+        const textWidth = label.text ? this.measureText(label.text, fontSize) : 0;
         const totalWidth = iconSize + gap + textWidth;
         const startX = center.x - totalWidth / 2;
         // Same line step as `paintLabelLines`: the whole stack is centered on
         // the anchor, so the icon line moves up by half of what is below it.
-        const step = this.theme.fontSize * 1.2;
+        const step = fontSize * 1.2;
         const firstLineY = center.y - (linesBelow.length * step) / 2;
         this.appendGlyph(group, label.icon, startX + iconSize / 2, firstLineY, iconSize, fill, {
             'data-icon': `fa:${label.name}`,
@@ -6357,7 +10113,7 @@ class SVGRenderer {
             text.setAttribute('text-anchor', 'middle');
             text.setAttribute('fill', fill);
             text.setAttribute('font-family', this.theme.fontFamily);
-            this.paintLabelLines(text, label.text, { x: startX + iconSize + gap + textWidth / 2, y: firstLineY }, this.theme.fontSize, 'center');
+            this.paintLabelLines(text, label.text, { x: startX + iconSize + gap + textWidth / 2, y: firstLineY }, fontSize, 'center');
             group.appendChild(text);
         }
         if (linesBelow.length === 0)
@@ -6367,8 +10123,18 @@ class SVGRenderer {
         rest.setAttribute('fill', fill);
         rest.setAttribute('font-family', this.theme.fontFamily);
         const belowCenter = firstLineY + step + ((linesBelow.length - 1) * step) / 2;
-        this.paintLabelLines(rest, linesBelow.map(stripUnknownFontAwesomeToken).join('\n'), { x: center.x, y: belowCenter }, this.theme.fontSize, 'center');
+        this.paintLabelLines(rest, linesBelow.map(stripUnknownFontAwesomeToken).join('\n'), { x: center.x, y: belowCenter }, fontSize, 'center');
         group.appendChild(rest);
+    }
+    usecaseSlash(start, end) {
+        const marker = document.createElementNS(SVG_NS, 'path');
+        marker.setAttribute('data-usecase-business-slash', '');
+        marker.setAttribute('d', 'M ' + start.x + ' ' + start.y + ' L ' + end.x + ' ' + end.y);
+        marker.setAttribute('fill', 'none');
+        marker.setAttribute('stroke', this.theme.colors.nodeStroke);
+        marker.setAttribute('stroke-width', '1.4');
+        marker.setAttribute('stroke-linecap', 'round');
+        return marker;
     }
     createNodeShape(node) {
         const { bounds, shape } = node;
@@ -6376,6 +10142,47 @@ class SVGRenderer {
         const cx = node.center.x;
         const cy = node.center.y;
         switch (shape) {
+            case 'UsecaseEllipse': {
+                const ellipse = document.createElementNS(SVG_NS, 'ellipse');
+                ellipse.setAttribute('cx', String(cx));
+                ellipse.setAttribute('cy', String(cy));
+                ellipse.setAttribute('rx', String(width / 2));
+                ellipse.setAttribute('ry', String(height / 2));
+                return ellipse;
+            }
+            case 'UsecaseActor': {
+                const g = document.createElementNS(SVG_NS, 'g');
+                const frame = document.createElementNS(SVG_NS, 'rect');
+                for (const [key, value] of Object.entries({ x, y, width, height, rx: 7 })) {
+                    frame.setAttribute(key, String(value));
+                }
+                frame.setAttribute('fill-opacity', '.32');
+                frame.setAttribute('stroke-opacity', '.3');
+                const head = document.createElementNS(SVG_NS, 'circle');
+                head.setAttribute('cx', String(cx));
+                head.setAttribute('cy', String(y + 12));
+                head.setAttribute('r', node.usecase?.hollow || node.usecase?.business ? '5.2' : '4.5');
+                head.setAttribute('fill', 'none');
+                const body = document.createElementNS(SVG_NS, 'path');
+                if (node.usecase?.hollow) {
+                    body.setAttribute('data-usecase-hollow', '');
+                    const p = (dx, dy) => (cx + dx) + ' ' + (y + dy);
+                    const figure = [[-4, 18], [-9, 21], [-8, 25], [-4, 24], [-4, 28], [-8, 38], [-4, 40],
+                        [0, 33], [4, 40], [8, 38], [4, 28], [4, 24], [8, 25], [9, 21], [4, 18]];
+                    body.setAttribute('d', 'M ' + figure.map(([dx, dy]) => p(dx, dy)).join(' L ') + ' Z');
+                    body.setAttribute('stroke-linejoin', 'round');
+                }
+                else {
+                    body.setAttribute('d', `M ${cx} ${y + 17} V ${y + 29} M ${cx - 8} ${y + 22} H ${cx + 8} M ${cx - 7} ${y + 39} L ${cx} ${y + 29} L ${cx + 7} ${y + 39}`);
+                }
+                body.setAttribute('fill', 'none');
+                body.setAttribute('stroke-linecap', 'round');
+                g.setAttribute('data-usecase-actor-glyph', '');
+                g.append(frame, head, body);
+                if (node.usecase?.business)
+                    g.appendChild(this.usecaseSlash({ x: cx + .8, y: y + 16.5 }, { x: cx + 4.4, y: y + 10.2 }));
+                return g;
+            }
             case 'RoundedRect': {
                 const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
                 rect.setAttribute('x', String(x));
@@ -6422,6 +10229,14 @@ class SVGRenderer {
                 ].join(' '));
                 return polygon;
             }
+            case 'ParallelogramLeft':
+            case 'TrapezoidTop':
+            case 'LeftNotchedRectangle':
+            case 'Card': {
+                const polygon = document.createElementNS(SVG_NS, 'polygon');
+                polygon.setAttribute('points', flowOutlinePolygon(bounds, shape).map(p => `${p.x},${p.y}`).join(' '));
+                return polygon;
+            }
             case 'Parallelogram': {
                 const polygon = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
                 const offset = width * 0.15;
@@ -6456,6 +10271,190 @@ class SVGRenderer {
                 inner.setAttribute('r', String(Math.min(width, height) * 0.3));
                 group.appendChild(outer);
                 group.appendChild(inner);
+                return group;
+            }
+            case 'HorizontalCylinder': {
+                const cap = width * .09;
+                const body = document.createElementNS(SVG_NS, 'path');
+                body.setAttribute('d', `M ${x + cap} ${y} H ${x + width - cap} A ${cap} ${height / 2} 0 0 1 ${x + width - cap} ${y + height} `
+                    + `H ${x + cap} A ${cap} ${height / 2} 0 0 1 ${x + cap} ${y} Z`);
+                const opening = document.createElementNS(SVG_NS, 'path');
+                opening.setAttribute('d', `M ${x + cap} ${y} A ${cap} ${height / 2} 0 0 1 ${x + cap} ${y + height}`);
+                opening.setAttribute('fill', 'none');
+                const group = document.createElementNS(SVG_NS, 'g');
+                group.setAttribute('data-node-shape', 'horizontal-cylinder');
+                group.append(body, opening);
+                return group;
+            }
+            case 'LinedProcess':
+            case 'DividedProcess':
+            case 'WindowPane':
+            case 'TaggedProcess': {
+                const group = document.createElementNS(SVG_NS, 'g');
+                const outline = document.createElementNS(SVG_NS, 'rect');
+                for (const [key, value] of Object.entries({ x, y, width, height }))
+                    outline.setAttribute(key, String(value));
+                group.appendChild(outline);
+                for (const [a, b] of frameDecoration(shape, bounds).lines) {
+                    const rule = document.createElementNS(SVG_NS, 'line');
+                    for (const [key, value] of Object.entries({ x1: a.x, y1: a.y, x2: b.x, y2: b.y }))
+                        rule.setAttribute(key, String(value));
+                    group.appendChild(rule);
+                }
+                return group;
+            }
+            case 'SmallStart':
+            case 'FilledJunction':
+            case 'FramedStop':
+            case 'CrossedSummary': {
+                const r = Math.min(width, height) / 2;
+                const glyph = document.createElementNS(SVG_NS, 'g');
+                glyph.setAttribute('data-flow-symbol', shape);
+                const circle = (radius) => {
+                    const el = document.createElementNS(SVG_NS, 'circle');
+                    el.setAttribute('cx', String(cx));
+                    el.setAttribute('cy', String(cy));
+                    el.setAttribute('r', String(radius));
+                    return el;
+                };
+                glyph.appendChild(circle(r));
+                if (shape === 'FramedStop') {
+                    const dot = circle(r * 5 / 14);
+                    dot.setAttribute('fill', isSafeColorValue(node.style?.stroke) ? node.style.stroke : this.theme.colors.nodeStroke);
+                    dot.setAttribute('stroke', 'none');
+                    glyph.appendChild(dot);
+                }
+                else if (shape === 'CrossedSummary') {
+                    const leg = r / Math.SQRT2;
+                    for (const sign of [-1, 1]) {
+                        const rule = document.createElementNS(SVG_NS, 'line');
+                        rule.setAttribute('x1', String(cx - leg));
+                        rule.setAttribute('x2', String(cx + leg));
+                        rule.setAttribute('y1', String(cy - sign * leg));
+                        rule.setAttribute('y2', String(cy + sign * leg));
+                        glyph.appendChild(rule);
+                    }
+                }
+                return glyph;
+            }
+            case 'FlowForkJoin': {
+                const bar = document.createElementNS(SVG_NS, 'rect');
+                bar.setAttribute('data-flow-symbol', shape);
+                for (const [key, value] of Object.entries({ x, y, width, height }))
+                    bar.setAttribute(key, String(value));
+                return bar;
+            }
+            case 'DelayCap':
+            case 'DirectStorage':
+            case 'LinedDisk':
+            case 'CurvedDisplay':
+            case 'StoredData': {
+                const device = document.createElementNS(SVG_NS, 'g');
+                device.setAttribute('data-device-shape', shape);
+                const { outline, seams } = deviceGeometry(bounds, shape);
+                const shell = document.createElementNS(SVG_NS, 'path');
+                shell.setAttribute('data-device-outline', '');
+                shell.setAttribute('d', outline);
+                device.appendChild(shell);
+                for (const d of seams) {
+                    const seam = document.createElementNS(SVG_NS, 'path');
+                    seam.setAttribute('data-device-seam', '');
+                    seam.setAttribute('d', d);
+                    seam.setAttribute('fill', 'none');
+                    device.appendChild(seam);
+                }
+                return device;
+            }
+            case 'BraceLeft':
+            case 'BraceRight':
+            case 'BracePair': {
+                const group = document.createElementNS(SVG_NS, 'g');
+                group.setAttribute('data-annotation-shape', shape);
+                for (const side of (shape === 'BracePair' ? ['left', 'right'] : [shape === 'BraceLeft' ? 'left' : 'right'])) {
+                    const path = document.createElementNS(SVG_NS, 'path');
+                    path.setAttribute('d', braceStroke(bounds, side));
+                    path.setAttribute('fill', 'none');
+                    path.setAttribute('stroke-linecap', 'round');
+                    group.appendChild(path);
+                }
+                return group;
+            }
+            case 'LightningBolt': {
+                const outline = document.createElementNS(SVG_NS, 'polygon');
+                outline.setAttribute('data-annotation-shape', shape);
+                outline.setAttribute('data-flow-symbol', shape);
+                outline.setAttribute('points', boltOutline(bounds).map(p => p.x + ',' + p.y).join(' '));
+                return outline;
+            }
+            case 'CollateHourglass':
+            case 'ExtractTriangle':
+            case 'LoopLimit':
+            case 'FlippedTriangle':
+            case 'SlopedRectangle': {
+                const outline = document.createElementNS(SVG_NS, 'polygon');
+                outline.setAttribute('data-workshop-shape', shape);
+                outline.setAttribute('points', workshopPolygon(bounds, shape).map(p => p.x + ',' + p.y).join(' '));
+                return outline;
+            }
+            case 'StackedProcess': {
+                const stack = document.createElementNS(SVG_NS, 'g');
+                stack.setAttribute('data-workshop-shape', shape);
+                for (const layer of processLayers(bounds)) {
+                    const frame = document.createElementNS(SVG_NS, 'rect');
+                    for (const [attr, val] of Object.entries(layer))
+                        frame.setAttribute(attr, String(val));
+                    stack.appendChild(frame);
+                }
+                return stack;
+            }
+            case 'PaperTape': {
+                const tape = document.createElementNS(SVG_NS, 'path');
+                tape.setAttribute('data-workshop-shape', shape);
+                tape.setAttribute('d', tapePath(bounds));
+                return tape;
+            }
+            case 'Document':
+            case 'LinedDocument':
+            case 'StackedDocument':
+            case 'TaggedDocument': {
+                const group = document.createElementNS(SVG_NS, 'g');
+                group.setAttribute('data-paper-shape', shape);
+                const { paths, rule } = paperGeometry(bounds, shape);
+                for (const d of paths) {
+                    const sheet = document.createElementNS(SVG_NS, 'path');
+                    sheet.setAttribute('d', d);
+                    sheet.setAttribute('data-paper-sheet', '');
+                    group.appendChild(sheet);
+                }
+                if (rule) {
+                    const mark = document.createElementNS(SVG_NS, 'path');
+                    mark.setAttribute('d', rule);
+                    mark.setAttribute('fill', 'none');
+                    mark.setAttribute('data-paper-rule', '');
+                    group.appendChild(mark);
+                }
+                return group;
+            }
+            case 'TextBlock': {
+                const surface = document.createElementNS(SVG_NS, 'rect');
+                surface.classList.add('text');
+                for (const [key, value] of Object.entries({ x, y, width, height }))
+                    surface.setAttribute(key, String(value));
+                return surface;
+            }
+            case 'DataStore': {
+                const group = document.createElementNS(SVG_NS, 'g');
+                const surface = document.createElementNS(SVG_NS, 'rect');
+                for (const [key, value] of Object.entries({ x, y, width, height }))
+                    surface.setAttribute(key, String(value));
+                surface.setAttribute('stroke', 'none');
+                group.appendChild(surface);
+                for (const level of [y, y + height]) {
+                    const rail = document.createElementNS(SVG_NS, 'line');
+                    for (const [key, value] of Object.entries({ x1: x, y1: level, x2: x + width, y2: level }))
+                        rail.setAttribute(key, String(value));
+                    group.appendChild(rail);
+                }
                 return group;
             }
             case 'Cylinder': {
@@ -6508,10 +10507,19 @@ class SVGRenderer {
             }
             case 'Bar': {
                 const bar = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-                bar.setAttribute('x', String(x));
-                bar.setAttribute('y', String(cy - 5));
-                bar.setAttribute('width', String(width));
-                bar.setAttribute('height', '10');
+                if (width < height) {
+                    bar.setAttribute('x', String(cx - width / 2));
+                    bar.setAttribute('y', String(y));
+                    bar.setAttribute('width', String(width));
+                    bar.setAttribute('height', String(height));
+                }
+                else {
+                    bar.setAttribute('x', String(x));
+                    bar.setAttribute('y', String(cy - 5));
+                    bar.setAttribute('width', String(width));
+                    bar.setAttribute('height', '10');
+                }
+                bar.setAttribute('rx', '3');
                 bar.setAttribute('fill', this.theme.colors.nodeStroke);
                 return bar;
             }
@@ -6537,19 +10545,31 @@ class SVGRenderer {
             return g;
         const endMarkerStyle = edge.end_marker ? markerToArrowStyle(edge.end_marker) : null;
         const fontSize = this.theme.fontSize - 2;
-        const labelLines = edge.label_lines?.length ? edge.label_lines : [edge.label ?? ''];
+        const rawLabelLines = edge.label_lines?.length ? edge.label_lines : [edge.label ?? ''];
+        const fontAwesomeLabel = edge.label ? parseFontAwesomeLabel(rawLabelLines[0] ?? '') : undefined;
+        const labelLines = fontAwesomeLabel
+            ? rawLabelLines.slice(1).map(stripUnknownFontAwesomeToken)
+            : rawLabelLines.map(stripUnknownFontAwesomeToken);
+        const firstLineWidth = fontAwesomeLabel
+            ? fontSize + (fontAwesomeLabel.text ? 4 + this.measureText(fontAwesomeLabel.text, fontSize) : 0)
+            : this.measureText(labelLines[0] ?? '', fontSize);
+        const remainingWidths = (fontAwesomeLabel ? labelLines : labelLines.slice(1))
+            .map(line => this.measureText(line, fontSize));
         const labelSize = edge.label ? {
-            width: Math.max(...labelLines.map(line => this.measureText(line, fontSize))) + 8,
-            height: fontSize + (labelLines.length - 1) * fontSize * 1.2 + 6,
+            width: Math.max(firstLineWidth, ...remainingWidths) + 8,
+            height: fontSize + (rawLabelLines.length - 1) * fontSize * 1.2 + 6,
         } : undefined;
-        const { path: edgeResult, label } = pathOverride ? { path: pathOverride, label: undefined }
+        const { path: edgeResult, label, checkSystemShaft } = pathOverride ? { path: pathOverride, label: undefined, checkSystemShaft: undefined }
             : lanes.route(edge, this.resolveEdgePath(edge, sourceNode, targetNode, endMarkerStyle), labelSize);
         g.setAttribute('data-from', edge.from);
         g.setAttribute('data-to', edge.to);
+        if (edge.geometry_version === 3)
+            g.setAttribute('data-gitgraph-fork', '');
         // Draw the edge path (ends at arrow base, not arrow tip)
         const edgeColor = isSafeColorValue(edge.stroke_color) ? edge.stroke_color : this.theme.colors.edgeStroke;
         const pathEl = document.createElementNS('http://www.w3.org/2000/svg', 'path');
         pathEl.setAttribute('d', edgeResult.path);
+        checkSystemShaft?.(d => pathEl.setAttribute('d', d));
         pathEl.setAttribute('fill', 'none');
         pathEl.setAttribute('stroke', edgeColor);
         pathEl.setAttribute('stroke-width', edge.stroke_width || String(strokeWidth(edge)));
@@ -6586,11 +10606,15 @@ class SVGRenderer {
             }
         }
         if (edge.label && labelSize) {
-            const labelPos = label ?? edge.label_anchor ?? edge.label_position ?? this.computeLabelPosition(edgeResult);
-            const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-            text.setAttribute('text-anchor', 'middle');
-            text.setAttribute('fill', this.theme.colors.edgeLabel);
-            text.setAttribute('font-family', this.theme.fontFamily);
+            const proposed = label ?? edge.label_anchor ?? edge.label_position ?? this.computeLabelPosition(edgeResult);
+            const labelBase = edge.geometry_version === 2 && (sourceNode.hidden || targetNode.hidden)
+                ? this.groupEndpointCaption(proposed, labelSize, pathEl, sourceNode, targetNode, nodeMap)
+                : proposed;
+            const offset = edge.c4_label_offset;
+            const authored = offset && Number.isFinite(offset.x) && Number.isFinite(offset.y)
+                && Math.abs(offset.x) <= 1024 && Math.abs(offset.y) <= 1024;
+            const labelPos = authored ? { x: labelBase.x + offset.x, y: labelBase.y + offset.y } : labelBase;
+            const labelColor = isSafeColorValue(edge.c4_label_color) ? edge.c4_label_color : this.theme.colors.edgeLabel;
             const bg = document.createElementNS(SVG_NS, 'rect');
             bg.setAttribute('x', String(labelPos.x - labelSize.width / 2));
             bg.setAttribute('y', String(labelPos.y - labelSize.height / 2));
@@ -6598,14 +10622,186 @@ class SVGRenderer {
             bg.setAttribute('height', String(labelSize.height));
             bg.setAttribute('fill', this.theme.colors.background);
             bg.setAttribute('rx', '2');
+            if (authored) {
+                bg.setAttribute('data-c4-label-offset', offset.x + ',' + offset.y);
+                bg.setAttribute('data-c4-label-base', labelBase.x + ',' + labelBase.y);
+                if (edge.c4_slide_label)
+                    bg.setAttribute('data-c4-slide-label', '');
+            }
             g.appendChild(bg);
             const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
-            title.textContent = edge.label;
+            title.textContent = fontAwesomeLabel
+                ? ([fontAwesomeLabel.text, ...labelLines].filter(Boolean).join('\n') || fontAwesomeLabel.name)
+                : labelLines.join('\n');
             g.appendChild(title);
-            this.paintLabelLines(text, labelLines.join('\n'), labelPos, fontSize, 'center');
-            g.appendChild(text);
+            if (fontAwesomeLabel) {
+                this.appendFontAwesomeLabel(g, fontAwesomeLabel, labelLines, labelPos, labelColor, fontSize);
+            }
+            else {
+                const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+                text.setAttribute('text-anchor', 'middle');
+                text.setAttribute('fill', labelColor);
+                text.setAttribute('font-family', this.theme.fontFamily);
+                this.paintLabelLines(text, labelLines.join('\n'), labelPos, fontSize, 'center');
+                g.appendChild(text);
+            }
         }
         return g;
+    }
+    groupEndpointCaption(original, size, shaft, source, target, nodes) {
+        const endpointFrames = [source, target].filter(node => node.hidden).map(paintedBounds);
+        const covers = (p, b, gap = 0) => p.x - size.width / 2 < b.x + b.width + gap && p.x + size.width / 2 > b.x - gap
+            && p.y - size.height / 2 < b.y + b.height + gap && p.y + size.height / 2 > b.y - gap;
+        if (!endpointFrames.some(b => covers(original, b)) || typeof shaft.getTotalLength !== 'function')
+            return original;
+        const length = shaft.getTotalLength();
+        if (!Number.isFinite(length) || length < 2)
+            return original;
+        const obstacles = [...endpointFrames, ...[...nodes.values()].filter(node => !node.hidden).map(paintedBounds)];
+        // Keep the caption on this relationship and outside its frame. Where
+        // the route has no room, keep the original instead of hiding or guessing.
+        for (const ratio of [.5, .45, .55, .35, .65, .25, .75, .2, .8]) {
+            const at = shaft.getPointAtLength(length * ratio);
+            if (Number.isFinite(at.x) && Number.isFinite(at.y) && obstacles.every(b => !covers(at, b, 1)))
+                return at;
+        }
+        return original;
+    }
+    /**
+     * A configured row change can put the authored caption offset on a card.
+     * Keep that offset, but seek a different anchor on the same painted shaft.
+     * Leave other labels and all paths untouched when there is no safe anchor.
+     */
+    slideC4RowLabelBases(svg, nodeFrames, titles) {
+        const authored = Array.from(svg.querySelectorAll('rect[data-c4-label-offset]'));
+        if (!authored.length || authored.length > 64 || nodeFrames.length > 128)
+            return;
+        const groups = Array.from(svg.querySelectorAll('g.edge'));
+        if (groups.length > 64)
+            return;
+        const boxOf = (el) => ({
+            x: Number(el.getAttribute('x')), y: Number(el.getAttribute('y')),
+            width: Number(el.getAttribute('width')), height: Number(el.getAttribute('height')),
+        });
+        const hit = (a, b, p = 0) => a.x < b.x + b.width + p && a.x + a.width + p > b.x
+            && a.y < b.y + b.height + p && a.y + a.height + p > b.y;
+        // Keep authored offsets exact. Prefer moving the later label's base;
+        // when its route has no safe anchor, try the other label on its own route.
+        const later = new Set();
+        const earlier = new Set();
+        for (const [i, el] of authored.entries()) {
+            const box = boxOf(el);
+            for (const other of authored.slice(0, i)) {
+                if (hit(box, boxOf(other), -2)) {
+                    later.add(el);
+                    earlier.add(other);
+                }
+            }
+        }
+        const movable = [...new Set([...authored.filter(el => el.hasAttribute('data-c4-slide-label')), ...later, ...earlier])];
+        if (!movable.length)
+            return;
+        const collisions = (el, original) => authored.some(other => el !== other && hit(original, boxOf(other), -2));
+        const traces = [];
+        const knownLabels = groups.flatMap(g => Array.from(g.querySelectorAll(':scope > rect')));
+        for (const group of groups) {
+            const path = group.querySelector(':scope > path');
+            if (!path || typeof path.getTotalLength !== 'function')
+                return;
+            const length = path.getTotalLength();
+            if (!Number.isFinite(length) || length < 1)
+                return;
+            const marks = Array.from(group.querySelectorAll(':scope > polygon, :scope > polyline')).flatMap(p => {
+                const coords = this.parsePoints(p.getAttribute('points') ?? '');
+                if (coords.length < 2)
+                    return [];
+                const x = coords.map(p => p.x), y = coords.map(p => p.y);
+                const left = Math.min(...x), top = Math.min(...y);
+                return [{ x: left, y: top, width: Math.max(...x) - left, height: Math.max(...y) - top }];
+            });
+            traces.push({ group, path, length, marks });
+        }
+        const shaftSamples = (t) => {
+            const count = Math.max(2, Math.min(256, Math.ceil(t.length / 4)));
+            return Array.from({ length: count + 1 }, (_, i) => {
+                const p = t.path.getPointAtLength(t.length * i / count);
+                return { x: p.x - 2, y: p.y - 2, width: 4, height: 4 };
+            });
+        };
+        let sampled;
+        for (const el of movable) {
+            const original = boxOf(el);
+            if (!collisions(el, original)
+                && !(el.hasAttribute('data-c4-slide-label') && nodeFrames.some(n => hit(original, n))))
+                continue;
+            const active = traces.find(t => t.group === el.parentNode);
+            const text = active?.group.querySelector(':scope > text');
+            if (!active || !text || typeof active.path.getPointAtLength !== 'function')
+                continue;
+            const [dx, dy] = (el.getAttribute('data-c4-label-offset') ?? '').split(',').map(Number);
+            const [bx, by] = (el.getAttribute('data-c4-label-base') ?? '').split(',').map(Number);
+            if (![dx, dy, bx, by].every(Number.isFinite))
+                continue;
+            const others = [...nodeFrames, ...titles, ...traces.flatMap(t => t.marks),
+                ...knownLabels.filter(l => l !== el).map(boxOf)];
+            sampled ??= traces.map(shaftSamples);
+            const count = Math.max(12, Math.min(160, Math.ceil(active.length / 6)));
+            const spots = Array.from({ length: count - 1 }, (_, i) => {
+                const point = active.path.getPointAtLength(active.length * (i + 1) / count);
+                return { point, cost: Math.hypot(point.x - bx, point.y - by) };
+            }).filter(s => s.cost <= 140).sort((a, b) => a.cost - b.cost);
+            for (const { point } of spots) {
+                const candidate = { ...original, x: point.x + dx - original.width / 2, y: point.y + dy - original.height / 2 };
+                if (others.some(b => hit(candidate, b, 4))
+                    || sampled.some((points, i) => traces[i] !== active && points.some(p => hit(candidate, p))))
+                    continue;
+                const shift = { x: candidate.x - original.x, y: candidate.y - original.y };
+                for (const part of [text, ...Array.from(text.querySelectorAll('tspan'))]) {
+                    for (const axis of ['x', 'y']) {
+                        const v = part.getAttribute(axis);
+                        if (v !== null && Number.isFinite(Number(v)))
+                            part.setAttribute(axis, String(Number(v) + shift[axis]));
+                    }
+                }
+                el.setAttribute('x', String(candidate.x));
+                el.setAttribute('y', String(candidate.y));
+                el.setAttribute('data-c4-label-base', point.x + ',' + point.y);
+                el.setAttribute('data-c4-label-reflowed', '');
+                break;
+            }
+        }
+        for (const el of movable)
+            el.removeAttribute('data-c4-slide-label');
+    }
+    fitC4OffsetLabels(svg, nodeFrames) {
+        const labels = Array.from(svg.querySelectorAll('rect[data-c4-label-offset]'));
+        if (!labels.length)
+            return;
+        const d = (svg.getAttribute('viewBox') ?? '').split(/\s+/).map(Number);
+        const [x, y, w, h] = d;
+        if (d.length !== 4 || d.some(v => !Number.isFinite(v)))
+            return;
+        let left = x, top = y, right = x + w, bottom = y + h;
+        let collisions = 0;
+        for (const el of labels) {
+            const a = Number(el.getAttribute('x')), b = Number(el.getAttribute('y'));
+            const width = Number(el.getAttribute('width')), height = Number(el.getAttribute('height'));
+            if (![a, b, width, height].every(Number.isFinite))
+                continue;
+            if (nodeFrames.some(n => a < n.x + n.width && a + width > n.x && b < n.y + n.height && b + height > n.y))
+                collisions++;
+            left = Math.min(left, a - 8);
+            top = Math.min(top, b - 8);
+            right = Math.max(right, a + width + 8);
+            bottom = Math.max(bottom, b + height + 8);
+        }
+        if (collisions)
+            svg.setAttribute('data-c4-style-overlap', String(collisions));
+        if (left === x && top === y && right === x + w && bottom === y + h)
+            return;
+        svg.setAttribute('viewBox', [left, top, right - left, bottom - top].join(' '));
+        svg.setAttribute('width', String(right - left));
+        svg.setAttribute('height', String(bottom - top));
     }
     resolveEdgePath(edge, sourceNode, targetNode, markerStyle = null) {
         const explicit = this.computeExplicitEdgePath(edge, sourceNode, targetNode);
@@ -6615,7 +10811,7 @@ class SVGRenderer {
         return computeEdgePath(edge.waypoints, sourceNode.bounds, targetNode.bounds, this.theme.curveStyle, this.theme.edgeGap, this.theme.arrowSize, sourceNode.shape, targetNode.shape, arrowStyle, strokeWidth(edge));
     }
     computeExplicitEdgePath(edge, sourceNode, targetNode) {
-        if ((edge.geometry_version !== 1 && edge.geometry_version !== 2) ||
+        if ((edge.geometry_version !== 1 && edge.geometry_version !== 2 && edge.geometry_version !== 3) ||
             !edge.source_boundary ||
             !edge.target_boundary ||
             !edge.path_end ||
@@ -6624,15 +10820,34 @@ class SVGRenderer {
             return undefined;
         }
         const directFlowEdge = edge.geometry_version === 2 && edge.waypoints.length === 2 && this.theme.curveStyle !== 'straight';
-        const arrowAngle = directFlowEdge || this.theme.curveStyle === 'step'
+        const bar = sourceNode.shape === 'FlowForkJoin' ? sourceNode
+            : targetNode.shape === 'FlowForkJoin' ? targetNode : undefined;
+        const mainAxis = bar && bar.bounds.width < bar.bounds.height ? 'x' : 'y';
+        const rankDelta = targetNode.center[mainAxis] - sourceNode.center[mainAxis];
+        const betweenRanks = edge.geometry_version === 2 && edge.waypoints.length === 2 && bar
+            && Math.abs(rankDelta) > bar.bounds[mainAxis === 'x' ? 'width' : 'height'];
+        const barAngle = mainAxis === 'x' ? (rankDelta >= 0 ? 0 : Math.PI) : Math.sign(rankDelta) * Math.PI / 2;
+        let arrowAngle = betweenRanks ? barAngle : directFlowEdge || this.theme.curveStyle === 'step'
             ? terminalAngleAtTargetBoundary(edge.target_boundary, targetNode.bounds, edge.final_tangent_angle)
             : edge.final_tangent_angle;
-        let sourceBoundary = directFlowEdge
-            ? flowAxisBoundary(paintedBounds(sourceNode), arrowAngle, 'source')
+        let sourceBoundary = directFlowEdge || betweenRanks
+            ? flowOutlinePort(sourceNode.bounds, sourceNode.shape, flowAxisBoundary(paintedBounds(sourceNode), arrowAngle, 'source'))
             : edge.source_boundary;
-        let targetBoundary = directFlowEdge
-            ? flowAxisBoundary(paintedBounds(targetNode), arrowAngle, 'target')
+        let targetBoundary = directFlowEdge || betweenRanks
+            ? flowOutlinePort(targetNode.bounds, targetNode.shape, flowAxisBoundary(paintedBounds(targetNode), arrowAngle, 'target'))
             : edge.target_boundary;
+        // Use a fork bar's facing long edge. Distinct destinations may leave
+        // at different slots; incoming relationships may share a valid port.
+        if (betweenRanks && bar === sourceNode) {
+            const across = mainAxis === 'x' ? 'y' : 'x';
+            const span = mainAxis === 'x' ? 'height' : 'width';
+            const lo = bar.bounds[across] + 6;
+            const hi = bar.bounds[across] + bar.bounds[span] - 6;
+            sourceBoundary[across] = Math.max(lo, Math.min(hi, targetNode.center[across]));
+        }
+        if (betweenRanks && !directFlowEdge) {
+            arrowAngle = Math.atan2(targetBoundary.y - sourceBoundary.y, targetBoundary.x - sourceBoundary.x);
+        }
         // A direct edge leaves its source along the arrow's axis; any other
         // leaves towards the next waypoint. A start marker is oriented by it.
         const next = edge.waypoints[1] ?? targetBoundary;
@@ -6646,10 +10861,10 @@ class SVGRenderer {
         const ends = endpoints(edge, this.theme, sourceBoundary, targetBoundary, startAngle, arrowAngle);
         return {
             ...ends,
-            path: this.buildExplicitPath(edge, ends.shaftStart, ends.pathEnd, arrowAngle, directFlowEdge),
+            path: this.buildExplicitPath(edge, ends.shaftStart, ends.pathEnd, arrowAngle, directFlowEdge, directFlowEdge && (sourceNode.hidden === true || targetNode.hidden === true)),
         };
     }
-    buildExplicitPath(edge, sourceBoundary, pathEnd, arrowAngle, directFlowEdge) {
+    buildExplicitPath(edge, sourceBoundary, pathEnd, arrowAngle, directFlowEdge, frameEndpoint) {
         const points = [
             sourceBoundary,
             ...edge.waypoints.slice(1, -1),
@@ -6661,15 +10876,46 @@ class SVGRenderer {
                 y: (edge.waypoints[0].y + edge.waypoints[1].y) / 2,
             }
             : undefined;
+        if (frameEndpoint && flowAxisElbow) {
+            const axis = Math.abs(Math.sin(arrowAngle)) >= Math.abs(Math.cos(arrowAngle)) ? 'y' : 'x';
+            const low = Math.min(sourceBoundary[axis], pathEnd[axis]);
+            const high = Math.max(sourceBoundary[axis], pathEnd[axis]);
+            // A container can be wider than half its center-to-center span.
+            // The elbow must still start out of the actual painted face.
+            if (flowAxisElbow[axis] <= low + 1 || flowAxisElbow[axis] >= high - 1)
+                flowAxisElbow[axis] = (low + high) / 2;
+        }
+        if (edge.geometry_version === 3) {
+            return this.theme.curveStyle === 'bezier' ? this.buildGitGraphForkPath(points) : this.buildStraightPath(points);
+        }
         if (this.theme.curveStyle === 'step') {
             return this.buildStepPath(points, arrowAngle, flowAxisElbow);
         }
         if (this.theme.curveStyle === 'bezier') {
             return directFlowEdge
-                ? this.buildFlowAxisBezierPath(points[0], points.at(-1), arrowAngle)
+                ? this.buildFlowAxisBezierPath(points[0], points.at(-1), arrowAngle, frameEndpoint)
                 : this.buildExplicitBezierPath(points, edge.final_tangent_angle);
         }
         return this.buildStraightPath(points);
+    }
+    buildGitGraphForkPath(points) {
+        const commands = [`M ${points[0].x} ${points[0].y}`];
+        // Rounding is bounded to 12 units and stays in the local corner's hull.
+        // Preserve the first radial tangent and the last time-axis approach.
+        for (let i = 1; i < points.length - 1; i++) {
+            const prev = points[i - 1], tip = points[i], next = points[i + 1];
+            const a = Math.hypot(prev.x - tip.x, prev.y - tip.y), b = Math.hypot(next.x - tip.x, next.y - tip.y);
+            const inset = Math.min(12, a / 3, b / 3);
+            if (inset < .05) {
+                commands.push(`L ${tip.x} ${tip.y}`);
+                continue;
+            }
+            const before = { x: tip.x + (prev.x - tip.x) * inset / a, y: tip.y + (prev.y - tip.y) * inset / a };
+            const after = { x: tip.x + (next.x - tip.x) * inset / b, y: tip.y + (next.y - tip.y) * inset / b };
+            commands.push(`L ${before.x} ${before.y} Q ${tip.x} ${tip.y} ${after.x} ${after.y}`);
+        }
+        const end = points.at(-1);
+        return [...commands, `L ${end.x} ${end.y}`].join(' ');
     }
     buildStraightPath(points) {
         const [start, ...rest] = points;
@@ -6741,13 +10987,14 @@ class SVGRenderer {
         const sign = dx >= 0 ? 1 : -1;
         return `M ${start.x} ${start.y} C ${start.x + tension * sign} ${start.y} ${end.x - tension * sign} ${end.y} ${end.x} ${end.y}`;
     }
-    buildFlowAxisBezierPath(start, end, angle) {
+    buildFlowAxisBezierPath(start, end, angle, frameEndpoint = false) {
         const vertical = Math.abs(Math.sin(angle)) >= Math.abs(Math.cos(angle));
         const forward = vertical ? Math.sign(Math.sin(angle)) || 1 : Math.sign(Math.cos(angle)) || 1;
         const distance = vertical ? Math.abs(end.y - start.y) : Math.abs(end.x - start.x);
         const routeDistance = Math.hypot(end.x - start.x, end.y - start.y);
-        const control = Math.min(Math.max(distance * .45, 16), 48);
-        const terminalControlDistance = Math.min(Math.max(routeDistance * .25, 32), 48);
+        const limit = frameEndpoint ? distance / 2 : 48;
+        const control = Math.min(Math.max(distance * .45, 16), 48, limit);
+        const terminalControlDistance = Math.min(Math.max(routeDistance * .25, 32), 48, limit);
         const firstControl = vertical
             ? { x: start.x, y: start.y + forward * control }
             : { x: start.x + forward * control, y: start.y };
@@ -6906,40 +11153,100 @@ class SVGRenderer {
                 }
                 break;
             }
+            case 'requirement_contains':
+            case 'requirement_arrow':
+            case 'usecase_open': {
+                const group = document.createElementNS(SVG_NS, 'g');
+                if (marker === 'usecase_open')
+                    group.setAttribute('data-usecase-dependency-arrow', '');
+                else {
+                    group.setAttribute('data-requirement-marker', marker);
+                    group.setAttribute('data-requirement-end', atStart ? 'source' : 'target');
+                }
+                const along = (depth, lateral) => ({
+                    x: anchor.x + Math.cos(angle) * depth - Math.sin(angle) * lateral,
+                    y: anchor.y + Math.sin(angle) * depth + Math.cos(angle) * lateral,
+                });
+                if (marker === 'requirement_contains') {
+                    const r = Math.min(half, 5);
+                    const circle = document.createElementNS(SVG_NS, 'circle');
+                    const center = along(-r, 0);
+                    circle.setAttribute('cx', String(center.x));
+                    circle.setAttribute('cy', String(center.y));
+                    circle.setAttribute('r', String(r));
+                    circle.setAttribute('fill', this.theme.colors.background);
+                    circle.setAttribute('stroke', this.theme.colors.edgeStroke);
+                    circle.setAttribute('stroke-width', '1.5');
+                    group.append(circle, line(along(-r * 2, 0), along(0, 0)), line(along(-r, -r), along(-r, r)));
+                }
+                else {
+                    const tip = edgeResult.arrowTip;
+                    const base = (lateral) => ({
+                        x: tip.x - Math.cos(angle) * size - Math.sin(angle) * lateral,
+                        y: tip.y - Math.sin(angle) * size + Math.cos(angle) * lateral,
+                    });
+                    group.append(line(base(-half), tip), line(base(half), tip));
+                }
+                elements.push(group);
+                break;
+            }
             case 'crow_zero_one':
             case 'crow_one':
             case 'crow_many':
             case 'crow_one_or_more': {
-                // Crow's-foot glyphs point back along the edge from the anchor.
-                const back = angle + Math.PI;
-                const prong = (spread, length) => {
-                    const a = back + spread;
-                    return line(anchor, { x: anchor.x + Math.cos(a) * length, y: anchor.y + Math.sin(a) * length });
+                const cardinality = {
+                    crow_zero_one: '0..1', crow_one: '1', crow_many: '0..*', crow_one_or_more: '1..*',
+                }[marker];
+                const group = document.createElementNS(SVG_NS, 'g');
+                group.setAttribute('data-er-end', atStart ? 'source' : 'target');
+                group.setAttribute('data-er-cardinality', cardinality);
+                group.setAttribute('data-center-x', String(anchor.x));
+                group.setAttribute('data-center-y', String(anchor.y));
+                group.setAttribute('stroke', this.theme.colors.edgeStroke);
+                group.setAttribute('stroke-width', '1.5');
+                // At each entity, the outer glyph is the maximum and the inner glyph the minimum.
+                const ux = -Math.cos(angle);
+                const uy = -Math.sin(angle);
+                const at = (depth, lateral = 0) => ({
+                    x: anchor.x + size * (depth * ux - lateral * uy),
+                    y: anchor.y + size * (depth * uy + lateral * ux),
+                });
+                const segment = (from, to) => {
+                    const el = line(from, to);
+                    el.removeAttribute('stroke');
+                    el.removeAttribute('stroke-width');
+                    return el;
                 };
-                // Fork prongs for "many" sides.
-                if (marker === 'crow_many' || marker === 'crow_one_or_more') {
-                    elements.push(prong(-0.5, size), prong(0, size), prong(0.5, size));
+                const bar = (depth) => {
+                    const el = segment(at(depth, -0.43), at(depth, .43));
+                    el.setAttribute('data-er-symbol', 'bar');
+                    return el;
+                };
+                const many = marker === 'crow_many' || marker === 'crow_one_or_more';
+                if (many) {
+                    const fork = document.createElementNS(SVG_NS, 'g');
+                    fork.setAttribute('data-er-symbol', 'fork');
+                    for (const lateral of [-0.43, 0, .43])
+                        fork.appendChild(segment(at(.68), at(.12, lateral)));
+                    group.appendChild(fork);
                 }
-                // Single prong for "one".
-                if (marker === 'crow_one' || marker === 'crow_one_or_more') {
-                    elements.push(prong(0, size));
+                else {
+                    group.appendChild(bar(.24));
                 }
-                // Zero-or-one adds a circle after the prong.
-                if (marker === 'crow_zero_one') {
-                    elements.push(prong(0, size * 0.7));
-                    const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-                    const center = {
-                        x: anchor.x + Math.cos(back) * size * 0.55,
-                        y: anchor.y + Math.sin(back) * size * 0.55,
-                    };
+                if (marker === 'crow_zero_one' || marker === 'crow_many') {
+                    const center = at(1.1);
+                    const circle = document.createElementNS(SVG_NS, 'circle');
+                    circle.setAttribute('data-er-symbol', 'circle');
                     circle.setAttribute('cx', String(center.x));
                     circle.setAttribute('cy', String(center.y));
-                    circle.setAttribute('r', String(half * 0.6));
+                    circle.setAttribute('r', String(size * .25));
                     circle.setAttribute('fill', this.theme.colors.background);
-                    circle.setAttribute('stroke', this.theme.colors.edgeStroke);
-                    circle.setAttribute('stroke-width', '1.5');
-                    elements.push(circle);
+                    group.appendChild(circle);
                 }
+                else {
+                    group.appendChild(bar(1.1));
+                }
+                elements.push(group);
                 break;
             }
             case 'diamond': {
@@ -7033,7 +11340,7 @@ class SVGRenderer {
             y: Number(match[2]),
         };
     }
-    measureText(text, fontSize) {
+    measureText(text, fontSize, weight) {
         const fallbackWidth = text.length * fontSize * 0.6;
         try {
             const canvas = SVGRenderer.getCanvas();
@@ -7042,7 +11349,7 @@ class SVGRenderer {
             const ctx = canvas.getContext('2d');
             if (!ctx)
                 return fallbackWidth;
-            ctx.font = `${fontSize}px ${this.theme.fontFamily}`;
+            ctx.font = `${weight ? weight + ' ' : ''}${fontSize}px ${this.theme.fontFamily}`;
             return ctx.measureText(text).width;
         }
         catch {
@@ -7128,7 +11435,7 @@ const DIAGRAM_CATALOG = [
     ['zenuml', /^zenuml\b/],
     ['sankey', /^sankey(?:-beta)?\b/],
     ['xychart', /^xychart(?:-beta)?\b/],
-    ['block', /^block(?:-beta)?\b/],
+    ['block', /^block(?:-beta)?$/],
     ['packet', /^packet\b/],
     ['kanban', /^kanban\b/],
     ['architecture', /^architecture(?:-beta)?\b/],
@@ -7139,7 +11446,9 @@ const DIAGRAM_CATALOG = [
     ['ishikawa', /^ishikawa(?:-beta)?\b/],
     ['wardley', /^wardley\b/],
     ['cynefin', /^cynefin\b/],
-    ['treeview', /^tree\b/],
+    ['treeview', /^(?:tree|treeView-beta)$/],
+    ['usecase', /^usecase(?:-beta)?$/],
+    ['railroad', /^railroad(?:-(?:ebnf|abnf|peg))?-beta$/],
 ];
 function detectDiagramType(source) {
     // Leading blank lines, `%%` comment/init-directive lines, and one leading
@@ -7175,7 +11484,7 @@ const HTML_LABEL_LINE_BREAKS = {
     status: 'supported',
 };
 const SUPPORT_MATRIX = {
-    version: "1.0.0",
+    version: "1.1.1",
     mermaidVersion: MERMAID_COMPATIBILITY_VERSION,
     entries: [
         {
@@ -7200,11 +11509,12 @@ const SUPPORT_MATRIX = {
                 { id: 'flowchart.extended-length', label: 'extended edge lengths via extra dashes or equals signs', status: 'supported' },
                 { id: 'flowchart.chained-ampersand', label: 'A & B --> C & D multi-source and multi-target edges', status: 'supported' },
                 { id: 'flowchart.subgraph-containers', label: 'subgraph containers rendered as labeled boxes, including edges to container ids', status: 'supported' },
+                { id: 'flowchart.flat-subgraph-direction', label: 'independent directions for eligible named top-level leaf groups in horizontal flowcharts; direct outside-to-member links inherit the outer direction', status: 'partial' },
                 { id: 'flowchart.hyphenatedNodeId', label: 'hyphenated node ids', status: 'supported' },
                 { id: 'flowchart.entityCodeLabel', label: 'HTML entity code labels decoded to characters', status: 'supported' },
                 { id: 'flowchart.inlineClass', label: 'inline ::: class assignments', status: 'supported' },
                 { id: 'flowchart.linkStyle', label: 'linkStyle statements with safe color, stroke-width, and stroke-dasharray values', status: 'supported' },
-                { id: 'flowchart.expandedShape', label: 'A@{ shape: ..., label: ... } expanded shape declarations', status: 'supported' },
+                { id: 'flowchart.expandedShape', label: 'A@{ shape: ..., label: ... } expanded shapes, including subproc, cyl, lean-r/lean-l, trap-b/trap-t, dbl-circ, odd, datastore, text, notch-rect, lin-rect, div-rect, win-pane, tag-rect, doc, lin-doc, docs, tag-doc, flip-tri, sl-rect, st-rect, flag, sm-circ, fr-circ, f-circ, cross-circ, fork/join, delay, h-cyl, lin-cyl, curv-trap, hourglass, brace/brace-r/braces, bolt, tri, notch-pent, and bow-rect', status: 'supported' },
                 { id: 'flowchart.namedColors', label: 'CSS named colors, transparent, none, and currentColor in styles', status: 'supported' },
             ],
             unsupportedSyntax: [
@@ -7213,12 +11523,12 @@ const SUPPORT_MATRIX = {
                 { id: 'flowchart.invalidDirection', label: 'invalid graph/flowchart directions', status: 'unsupported' },
                 { id: 'flowchart.unterminatedLabel', label: 'unterminated node or edge labels', status: 'unsupported' },
                 { id: 'flowchart.expandedShapeUnsupported', label: 'expanded shape declarations with unsupported shape names or properties', status: 'unsupported' },
-                { id: 'flowchart.subgraph-direction', label: 'direction statements inside subgraphs (parsed, layout ignores them)', status: 'unsupported' },
+                { id: 'flowchart.subgraph-direction', label: 'nested or complex local subgraph directions outside the flat-group layout support (preserved in source)', status: 'unsupported' },
             ],
         },
         ...DIAGRAM_CATALOG
             .filter(([diagramType]) => diagramType !== 'flowchart')
-            .map(([diagramType]) => diagramType === 'sequence'
+            .map(([diagramType]) => diagramType === 'usecase' ? partialUsecase() : diagramType === 'sequence'
             ? partialSequence()
             : diagramType === 'class'
                 ? partialClass()
@@ -7238,13 +11548,18 @@ const SUPPORT_MATRIX = {
                                     ? fullySupported('gantt', [
                                         { id: 'gantt.title', label: 'chart titles drawn above the timeline (multi-line titles supported)', status: 'supported' },
                                         { id: 'gantt.dated-task', label: 'sectioned tasks with ISO start dates and Nd/Nw/Nh durations', status: 'supported' },
+                                        { id: 'gantt.civil-axis', label: 'civil-day time scale and date axis (common axisFormat date tokens)', status: 'supported' },
                                         { id: 'gantt.states', label: 'done, active, and crit task states rendered with colors', status: 'supported' },
                                         { id: 'gantt.milestones', label: 'milestone tasks rendered as diamonds', status: 'supported' },
                                         { id: 'gantt.dependencies', label: 'after <task> start dependencies', status: 'supported' },
-                                        { id: 'gantt.date-format', label: 'dateFormat directives built from YYYY, MM, and DD tokens', status: 'supported' },
-                                        { id: 'gantt.unix-date-format', label: 'dateFormat X, x, and unix unix-timestamp task dates', status: 'supported' },
+                                        { id: 'gantt.until', label: 'until <task IDs> uses the earliest referenced start', status: 'supported' },
+                                        { id: 'gantt.date-format', label: 'dateFormat full dates use YYYY, MM, and DD in declared order, with -, /, ., or no separator', status: 'supported' },
+                                        { id: 'gantt.unix-date-format', label: 'dateFormat X, x, and unix on an exact millisecond UTC time scale', status: 'supported' },
+                                        { id: 'gantt.clock', label: 'dateFormat HH:mm same-day clock schedules and milestone midpoints', status: 'supported' },
+                                        { id: 'gantt.vertical', label: 'vert full-height markers do not consume a task row', status: 'supported' },
                                         { id: 'gantt.multi-dependency', label: 'multiple after anchors (after t1 t2 starts after all finish)', status: 'supported' },
                                         { id: 'gantt.excludes', label: 'excludes weekends, weekdays, and dates with working-day duration expansion', status: 'supported' },
+                                        { id: 'gantt.weekend', label: 'weekend friday or saturday controls which days excludes weekends skips', status: 'supported' },
                                         { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' },
                                         { id: 'theme.init-directive', label: '%%{init}%% theme directive selecting the default, dark, light, neutral, forest, or minimal theme', status: 'supported' },
                                     ])
@@ -7298,7 +11613,9 @@ const SUPPORT_MATRIX = {
                                                                                                                         ? partialWardley()
                                                                                                                         : diagramType === 'cynefin'
                                                                                                                             ? partialCynefin()
-                                                                                                                            : planned(diagramType)),
+                                                                                                                            : diagramType === 'railroad'
+                                                                                                                                ? partialRailroad()
+                                                                                                                                : planned(diagramType)),
     ],
 };
 function getSupportMatrix() {
@@ -7337,6 +11654,10 @@ function analyzeSupport(source) {
 }
 function detectUnsupportedFeatures(source) {
     const diagramType = detectDiagramType(source);
+    if (diagramType === 'usecase')
+        return detectUnsupportedUsecaseFeatures(source);
+    if (diagramType === 'railroad')
+        return detectUnsupportedRailroadFeatures(source);
     if (diagramType === 'sequence') {
         return detectUnsupportedSequenceFeatures(source);
     }
@@ -7424,8 +11745,19 @@ function detectUnsupportedFeatures(source) {
     }
     if (diagramType === 'requirement')
         return [];
-    if (diagramType === 'gitgraph')
-        return [];
+    if (diagramType === 'gitgraph') {
+        // This option changes what position means. Warn rather than silently
+        // present chronological positions as parallel ancestry columns.
+        const lines = linesWithRanges$1(source);
+        const first = lines.findIndex(line => line.text.trim() !== '');
+        if (first < 0 || lines[first]?.text.trim() !== '---')
+            return [];
+        const end = lines.findIndex((line, i) => i > first && line.text.trim() === '---');
+        if (end < 0)
+            return [];
+        const option = lines.slice(first + 1, end).find(line => /^\s*parallelCommits:\s*true\s*(?:#.*)?$/.test(line.text));
+        return option ? [unsupportedSyntax('gitgraph.parallel-ignored', option, 'GitGraph parallelCommits is not supported; positions still show chronological commit order.')] : [];
+    }
     if (diagramType === 'c4')
         return [];
     if (diagramType !== 'flowchart') {
@@ -7911,16 +12243,34 @@ function detectUnsupportedSankeyFeatures(source) {
 }
 function detectUnsupportedQuadrantFeatures(source) {
     const features = [];
+    let header;
+    let body = false;
     for (const line of linesWithRanges$1(source)) {
         const trimmed = line.text.trim();
-        if (!trimmed || /^quadrantChart\b/i.test(trimmed))
+        if (!trimmed || trimmed.startsWith('%%'))
             continue;
-        // Point styling (radius/color/stroke), :::class, and classDef are
-        // supported; only front-matter configuration remains unsupported.
-        if (/^(?:---|config:|themeVariables:)/i.test(trimmed)) {
-            features.push(unsupportedSyntax('quadrant.advanced', line, 'Quadrant configuration and theme variables are not supported yet.', 'error'));
+        if (!body && trimmed === '---') {
+            if (header) {
+                header = undefined;
+                body = true;
+            }
+            else
+                header = line;
+            continue;
         }
+        if (header) {
+            // The native parser verifies nesting, duplicates, exact values and bounds.
+            if (!trimmed.startsWith('#') && !/^(config|quadrantChart|chartWidth|chartHeight|themeVariables|quadrant[1-4]TextFill):(?:\s|$)/.test(trimmed)) {
+                features.push(unsupportedSyntax('quadrant.advanced', line, 'Quadrant frontmatter only supports chartWidth, chartHeight and quadrant text fills.', 'error'));
+            }
+            continue;
+        }
+        body = true;
+        if (/^(?:---|config:|themeVariables:)/i.test(trimmed))
+            features.push(unsupportedSyntax('quadrant.advanced', line, 'Quadrant configuration belongs in a leading header.', 'error'));
     }
+    if (header)
+        features.push(unsupportedSyntax('quadrant.advanced', header, 'Quadrant frontmatter is missing its closing delimiter.', 'error'));
     return features;
 }
 /**
@@ -8165,6 +12515,17 @@ function isBlockShape(word) {
 }
 /** A relationship written as one word, `a-->b` or `a--b`. */
 const BLOCK_RELATIONSHIP = /^[A-Za-z_][A-Za-z0-9_]*(?:--|-->)[A-Za-z_][A-Za-z0-9_]*$/;
+/** Canonical quoted arrow captions; keep the legacy block-beta grammar unchanged. */
+const BLOCK_ARROW_CAPTION = /^[A-Za-z_][A-Za-z0-9_]*\s*--\s*"([^"\r\n]+)"\s*-->\s*[A-Za-z_][A-Za-z0-9_]*$/;
+function blockCaptionEnd(words, start) {
+    if (!words[start].includes('--') && !words[start + 1]?.startsWith('--'))
+        return start;
+    for (let end = start + 1; end <= Math.min(words.length, start + 5); end++) {
+        if (BLOCK_ARROW_CAPTION.exec(words.slice(start, end).join(' '))?.[1]?.trim())
+            return end;
+    }
+    return start;
+}
 /** A composite opener: the anonymous `block`, or `block:id["Label"][:span]`. */
 const BLOCK_COMPOSITE = /^block(?::[A-Za-z_][A-Za-z0-9_]*(?:\["[^"\r\n]+"\])?(?::[1-9]\d*)?)?$/;
 /**
@@ -8208,7 +12569,7 @@ function splitBlockWords(line) {
 }
 function detectUnsupportedBlockFeatures(source) {
     const features = [];
-    const unsupported = (line) => features.push(unsupportedSyntax('block.advanced', line, 'Block statements must be columns, block cells (id["Label"][:span] or space[:span]), composite blocks (block:id["Label"][:span] ... end), or id -- id relationships between declared blocks; arrows beyond -- and -->, advanced shapes, classes, styles, and edge labels are not supported yet.', 'error'));
+    const unsupported = (line) => features.push(unsupportedSyntax('block.advanced', line, 'Block statements must be columns, cells, composites, or relationships between declared blocks. Canonical block supports quoted captions on --> links; other arrow forms, advanced shapes, classes, and styles are not supported yet.', 'error'));
     // One entry per open grid, the document's own first: whether it has
     // placed a block yet, which is where its width may no longer be declared.
     // A stray `end` is reported on its own line and a composite left open on
@@ -8238,7 +12599,11 @@ function detectUnsupportedBlockFeatures(source) {
         let index = 0;
         while (index < words.length && valid) {
             const word = words[index];
-            if (word === 'columns' && /^(?:auto|[1-9]\d*)$/.test(words[index + 1] ?? '')) {
+            const captionEnd = canonical ? blockCaptionEnd(words, index) : index;
+            if (captionEnd > index) {
+                index = captionEnd;
+            }
+            else if (word === 'columns' && /^(?:auto|[1-9]\d*)$/.test(words[index + 1] ?? '')) {
                 valid = !grids[grids.length - 1];
                 index += 2;
             }
@@ -8311,40 +12676,110 @@ function detectUnsupportedKanbanFeatures(source) {
 }
 function detectUnsupportedTreemapFeatures(source) {
     const features = [];
+    let header;
+    let bodyStarted = false;
     for (const line of linesWithRanges$1(source)) {
         const trimmed = line.text.trim();
-        if (!trimmed || trimmed.startsWith('%%') || trimmed === 'treemap-beta')
+        if (!trimmed || (header ? trimmed.startsWith('#') : trimmed.startsWith('%%')))
             continue;
-        if (/^(?:---|config:|classDef\b|class\b|style\b|themeVariables:)/i.test(trimmed) || /:::[A-Za-z0-9_-]+/.test(trimmed)) {
-            features.push(unsupportedSyntax('treemap.advanced', line, 'Treemap classes and styles are not supported yet.', 'error'));
+        if (header) {
+            if (trimmed === '---') {
+                header = undefined;
+                bodyStarted = true;
+                continue;
+            }
+            // Only recognize scalar spellings here. WASM checks exact nesting,
+            // bounds and duplicates before applying any option.
+            let allowed = /^(?:title:\s*\S.*|config:|treemap:)$/.test(trimmed);
+            const setting = /^(theme|diagramPadding|valueFormat):\s*(.*?)$/.exec(trimmed);
+            if (setting) {
+                const raw = setting[2];
+                const unquoted = /^(["'])(.*)\1$/.exec(raw)?.[2] ?? raw;
+                allowed = setting[1] === 'theme' ? unquoted === 'forest'
+                    : setting[1] === 'diagramPadding' ? /^\d+$/.test(raw) && Number(raw) <= 1024
+                        : /^(?:\$0,0|\$,?|,|\$?,?\.[0-6][f%])$/.test(unquoted);
+            }
+            if (!allowed)
+                features.push(unsupportedSyntax('treemap.advanced', line, 'Unsupported Treemap frontmatter option.', 'error'));
+            continue;
+        }
+        if (!bodyStarted && trimmed === '---') {
+            header = line;
+            continue;
+        }
+        bodyStarted = true;
+        if (/^(?:---|config:|class\b|style\b|themeVariables:)/i.test(trimmed)) {
+            features.push(unsupportedSyntax('treemap.advanced', line, 'Treemap configuration belongs in a leading header. General class assignments and inline styles are unsupported.', 'error'));
         }
     }
+    if (header)
+        features.push(unsupportedSyntax('treemap.advanced', header, 'Treemap frontmatter is missing its closing delimiter.', 'error'));
     return features;
 }
 function detectUnsupportedRadarFeatures(source) {
     const features = [];
+    let header;
+    let body = false;
     for (const line of linesWithRanges$1(source)) {
         const trimmed = line.text.trim();
-        if (!trimmed || trimmed.startsWith('%%') || trimmed === 'radar-beta')
+        if (!trimmed || trimmed.startsWith('%%'))
             continue;
-        // `graticule circle|polygon` and `ticks N` are supported; configuration
-        // blocks, classes, and styles remain unsupported.
-        if (/^(?:---|config:|themeVariables:|classDef\b|class\b|style\b|showLegend\b)/i.test(trimmed) || /:::[A-Za-z0-9_-]+/.test(trimmed)) {
-            features.push(unsupportedSyntax('radar.advanced', line, 'Radar YAML configuration, classes, styles, and showLegend legends are not supported yet.', 'error'));
+        if (!body && trimmed === '---') {
+            if (header) {
+                header = undefined;
+                body = true;
+            }
+            else
+                header = line;
+            continue;
+        }
+        if (header) {
+            if (!trimmed.startsWith('#') && !/^title:\s*\S/.test(trimmed)) {
+                features.push(unsupportedSyntax('radar.advanced', line, 'Radar frontmatter only supports a scalar title.', 'error'));
+            }
+            continue;
+        }
+        body = true;
+        if (/^(?:---|config:|themeVariables:|classDef\b|class\b|style\b)/i.test(trimmed) || /:::[A-Za-z0-9_-]+/.test(trimmed)) {
+            features.push(unsupportedSyntax('radar.advanced', line, 'Radar advanced YAML options, classes, and custom styles are not supported yet.', 'error'));
         }
     }
+    if (header)
+        features.push(unsupportedSyntax('radar.advanced', header, 'Radar frontmatter is missing its closing delimiter.', 'error'));
     return features;
 }
 function detectUnsupportedPacketFeatures(source) {
     const features = [];
+    let header;
+    let body = false;
     for (const line of linesWithRanges$1(source)) {
         const trimmed = line.text.trim();
-        if (!trimmed || trimmed.startsWith('%%') || trimmed === 'packet')
+        if (!trimmed || trimmed.startsWith('%%'))
             continue;
+        if (!body && trimmed === '---') {
+            if (header) {
+                header = undefined;
+                body = true;
+            }
+            else
+                header = line;
+            continue;
+        }
+        if (header) {
+            // Layout options are interpreted and validated once in the Rust parser.
+            // Keep unknown styles/configurations out of the rendering pipeline.
+            if (!trimmed.startsWith('#') && !/^(title|config|packet|bitOrder|bitsPerRow|showBits|themeVariables|startByteColor):(?:\s|$)/.test(trimmed)) {
+                features.push(unsupportedSyntax('packet.advanced', line, 'Packet frontmatter only supports title, config.packet layout, and themeVariables.packet.startByteColor.', 'error'));
+            }
+            continue;
+        }
+        body = true;
         if (/^(?:---|config:|themeVariables:|classDef\b|class\b|style\b)/i.test(trimmed) || /:::[A-Za-z0-9_-]+/.test(trimmed)) {
-            features.push(unsupportedSyntax('packet.advanced', line, 'Packet YAML configuration, classes, and styles are not supported yet.', 'error'));
+            features.push(unsupportedSyntax('packet.advanced', line, 'Packet classes, styles, and configuration outside a leading header are not supported.', 'error'));
         }
     }
+    if (header)
+        features.push(unsupportedSyntax('packet.advanced', header, 'Packet frontmatter is missing its closing delimiter.', 'error'));
     return features;
 }
 function detectUnsupportedVennFeatures(source) {
@@ -8352,8 +12787,8 @@ function detectUnsupportedVennFeatures(source) {
         const trimmed = line.text.trim();
         if (!trimmed || trimmed.startsWith('%%') || trimmed === 'venn-beta')
             return [];
-        return /^(?:---|config:|themeVariables:|classDef\b|class\b|style\b|text\b)/i.test(trimmed) || /:::[A-Za-z0-9_-]+/.test(trimmed)
-            ? [unsupportedSyntax('venn.advanced', line, 'Venn styles and text annotations are not supported yet.', 'error')]
+        return /^(?:---|config:|themeVariables:|classDef\b|class\b|style\b)/i.test(trimmed) || /:::[A-Za-z0-9_-]+/.test(trimmed)
+            ? [unsupportedSyntax('venn.advanced', line, 'Venn custom styles and configuration are not supported yet.', 'error')]
             : [];
     });
 }
@@ -8479,6 +12914,7 @@ function partialClass() {
 function partialState() {
     return { diagramType: 'state', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS },
             { id: 'state.transition', label: 'named states, directed transitions, and labeled transitions', status: 'supported' },
+            { id: 'state.direction', label: 'layout direction directive (TD, TB, BT, LR, RL)', status: 'supported' },
             { id: 'state.pseudostates', label: 'start ([*]) and end ([*]) pseudostates', status: 'supported' },
             { id: 'state.composites', label: 'composite state blocks with flattened inner transitions and state aliases', status: 'supported' },
             { id: 'state.pseudostate-glyphs', label: 'choice diamonds and fork/join bars', status: 'supported' },
@@ -8490,9 +12926,13 @@ function partialState() {
 function partialEr() {
     return { diagramType: 'er', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS },
             { id: 'er.relationship', label: 'full crow’s-foot cardinality grammar (|o, ||, }o, }| -- .. o|, ||, o{, |{) with labels', status: 'supported' },
-            { id: 'er.attributes', label: 'entity attribute blocks with key markers and comments rendered inside entity boxes', status: 'supported' },
+            { id: 'er.direction', label: 'top-level direction TB, BT, LR or RL', status: 'supported' },
+            { id: 'er.standalone-entities', label: 'standalone identifiers and plain double-quoted Unicode names (also used in attributes and symbol-based relationships)', status: 'supported' },
+            { id: 'er.entity-aliases', label: 'entity declaration aliases with stable relationship IDs', status: 'supported' },
+            { id: 'er.cardinality-aliases', label: 'documented cardinality words with to or optionally to for unquoted IDs', status: 'supported' },
+            { id: 'er.attributes', label: 'entity attribute blocks with plain or quoted names, key markers and comments rendered inside entity boxes', status: 'supported' },
         ], unsupportedSyntax: [
-            { id: 'er.advanced', label: 'custom entity styling and relationship color directives', status: 'unsupported' },
+            { id: 'er.advanced', label: 'Markdown entity formatting, compound ER groups, custom entity styling and relationship color directives', status: 'unsupported' },
         ] };
 }
 function partialTimeline() {
@@ -8505,25 +12945,102 @@ function partialTimeline() {
         ] };
 }
 function partialMindmap() { return { diagramType: 'mindmap', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'mindmap.indent', label: 'space-indented hierarchy', status: 'supported' }, { id: 'mindmap.shapes', label: 'square, rounded, circle, stadium, cylinder, hexagon, and asymmetric node shapes', status: 'supported' }, { id: 'mindmap.icons', label: 'FontAwesome 4 icons rendered from ::icon() declarations; unknown icons degrade to plain text', status: 'supported' }], unsupportedSyntax: [{ id: 'mindmap.advanced', label: 'markdown strings and icon packs outside FontAwesome 4 (warned, rendered as text)', status: 'unsupported' }] }; }
-function partialRequirement() { return { diagramType: 'requirement', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'requirement.block', label: 'typed requirement blocks with id, text, risk, and verification method', status: 'supported' }, { id: 'requirement.relationship', label: 'labeled semantic relationships', status: 'supported' }], unsupportedSyntax: [{ id: 'requirement.advanced', label: 'custom requirement styling and advanced relation syntax', status: 'unsupported' }] }; }
-function partialGitGraph() { return { diagramType: 'gitgraph', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'gitgraph.commit', label: 'commits with ids, tags, and types including HIGHLIGHT coloring', status: 'supported' }, { id: 'gitgraph.branch-merge', label: 'branch, checkout, and merge history', status: 'supported' }, { id: 'gitgraph.cherry-pick', label: 'cherry-pick commits across branches', status: 'supported' }], unsupportedSyntax: [{ id: 'gitgraph.advanced', label: 'custom branch ordering and reverse commit rendering', status: 'unsupported' }] }; }
+function detectUnsupportedUsecaseFeatures(source) {
+    const features = [];
+    let frontmatter = false;
+    for (const line of linesWithRanges$1(source)) {
+        const value = line.text.trim();
+        if (!value || value.startsWith('%%'))
+            continue;
+        if (!frontmatter && value === '---') {
+            frontmatter = true;
+            continue;
+        }
+        if (!frontmatter || value === '---')
+            break;
+        if (/^usecase\s*:/.test(value) || /^theme:\s*(redux|neo)/i.test(value)) {
+            features.push(unsupportedSyntax('usecase.config', line, 'These values are not supported by the native use case renderer.', 'error'));
+        }
+        else if (/^(?:look|layout)\s*:/.test(value)) {
+            features.push(unsupportedSyntax('usecase.engine-native', line, 'Uses xmermaid native layout and draw style, not the requested Mermaid engine/look.', 'warning'));
+        }
+    }
+    return features;
+}
+function partialUsecase() {
+    return {
+        diagramType: 'usecase', status: 'partial',
+        supportedSyntax: [
+            { ...HTML_LABEL_LINE_BREAKS },
+            { id: 'usecase.actors-and-cases', label: 'actors and elliptical/rectangular use cases with named or quoted labels', status: 'supported' },
+            { id: 'usecase.business-stereotypes', label: 'normal and hollow actors, business actors and ellipses, and one plain visible stereotype per actor or case', status: 'supported' },
+            { id: 'usecase.boundaries', label: 'flat named system boundaries owning only their enclosed actors and cases', status: 'supported' },
+            { id: 'usecase.associations', label: 'directed, undirected and labelled associations; circle and cross endpoint markers', status: 'supported' },
+            { id: 'usecase.dependencies', label: 'explicit include, extend and generalization with validated endpoint types', status: 'supported' },
+            { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' },
+        ],
+        unsupportedSyntax: [
+            { id: 'usecase.config', label: 'icon metadata, custom styles, rich labels, notes, JSON, package/nested boundaries, or Mermaid theme/layout options', status: 'unsupported' },
+        ],
+    };
+}
+function partialRequirement() { return { diagramType: 'requirement', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'requirement.block', label: 'typed requirement blocks with id, text, risk, and verification method', status: 'supported' }, { id: 'requirement.relationship', label: 'seven relationship types with forward and reversed syntax', status: 'supported' }, { id: 'requirement.element', label: 'named elements with type and plain-text document references', status: 'supported' }, { id: 'requirement.direction', label: 'TB, BT, LR and RL layout direction', status: 'supported' }, { id: 'requirement.style', label: 'safe requirement and element style/classDef/class, shorthand and default classes', status: 'supported' }], unsupportedSyntax: [{ id: 'requirement.advanced', label: 'arbitrary CSS, rich Markdown text, Mermaid-specific looks and layout engines', status: 'unsupported' }] }; }
+function partialGitGraph() { return { diagramType: 'gitgraph', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'gitgraph.chronology', label: 'chronological branch lanes and distinct fork exits, in LR, TB or BT orientation', status: 'supported' }, { id: 'gitgraph.commit', label: 'commits with ids, tags, HIGHLIGHT coloring, and crossed REVERSE markers', status: 'supported' }, { id: 'gitgraph.named-main', label: 'leading config.gitGraph.mainBranchName, isolated to the initial branch', status: 'supported' }, { id: 'gitgraph.same-name-lanes', label: 'explicit repeated display names on different branches; ambiguous bare cherry-pick targets are rejected', status: 'supported' }, { id: 'gitgraph.branch-merge', label: 'branch creation makes that branch current; explicit checkout and two-parent merge history', status: 'supported' }, { id: 'gitgraph.cherry-pick', label: 'cherry-pick across branches; merge picks require an immediate parent, distinct from copied provenance', status: 'supported' }], unsupportedSyntax: [{ id: 'gitgraph.advanced', label: 'custom branch order, hidden branch or commit captions, parallel commits, and arbitrary diagram theme options', status: 'unsupported' }] }; }
 function partialC4() { return { diagramType: 'c4', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'c4.element', label: 'people, systems, containers, components, and external elements', status: 'supported' }, { id: 'c4.relationship', label: 'labeled directional relationships', status: 'supported' }, { id: 'c4.relationship-directions', label: 'Rel_Left/Right/Up/Down/Neighbor and BiRel', status: 'supported' }, { id: 'c4.boundaries', label: 'system, container, and enterprise boundaries plus deployment nodes rendered as containers', status: 'supported' }], unsupportedSyntax: [{ id: 'c4.advanced', label: 'custom element styling and relationship index macros', status: 'unsupported' }] }; }
 function partialZenUml() { return { diagramType: 'zenuml', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'zenuml.call', label: 'labeled direct calls', status: 'supported' }, { id: 'zenuml.return', label: 'labeled returns', status: 'supported' }, { id: 'zenuml.declarations', label: 'participant and actor declarations', status: 'supported' }, { id: 'zenuml.blocks', label: 'if / else / loop / for / while control blocks with one-line closers, rendered as sequence-style frames', status: 'supported' }, { id: 'zenuml.lifecycle', label: 'create/destroy participant lifecycle with lifeline termination', status: 'supported' }], unsupportedSyntax: [{ id: 'zenuml.advanced', label: 'sequence-style block keywords (alt/opt/par/critical/break/end) and bare return statements', status: 'unsupported' }] }; }
 function partialSankey() { return { diagramType: 'sankey', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'sankey.csv', label: 'three-column weighted CSV records', status: 'supported' }, { id: 'sankey.dag', label: 'acyclic weighted flows', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'sankey.invalidCsv', label: 'malformed CSV and non-three-column records', status: 'unsupported' }, { id: 'sankey.invalidValue', label: 'zero, negative, and non-finite weights', status: 'unsupported' }, { id: 'sankey.cycle', label: 'cyclic flow graphs', status: 'unsupported' }, { id: 'sankey.config', label: 'config:/YAML blocks with showValues drawing link values (unknown keys ignored with a warning)', status: 'supported' }, { id: 'sankey.advanced', label: 'custom node styling', status: 'unsupported' }] }; }
-function partialQuadrant() { return { diagramType: 'quadrant', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'quadrant.axes', label: 'title, axis labels, and quadrant captions', status: 'supported' }, { id: 'quadrant.points', label: 'normalized [0, 1] coordinate points', status: 'supported' }, { id: 'quadrant.point-styling', label: 'direct radius, color, stroke-color, and stroke-width point styles', status: 'supported' }, { id: 'quadrant.point-links', label: 'point-to-point connectors (A --> B) accepted; endpoints render, connector line not drawn', status: 'supported' }, { id: 'quadrant.classes', label: 'classDef definitions (color or fill) and leading or trailing :::class point references', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'quadrant.advanced', label: 'front-matter configuration and theme variables', status: 'unsupported' }] }; }
-function partialXyChart() { return { diagramType: 'xychart', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'xychart.categorical-axis', label: 'categorical x-axis labels (with optional titles) and numeric y-axis ranges', status: 'supported' }, { id: 'xychart.numeric-axis', label: 'numeric x-axis ranges and auto y-axis ranges from data', status: 'supported' }, { id: 'xychart.horizontal', label: 'horizontal XY chart orientation', status: 'supported' }, { id: 'xychart.axis-titles', label: 'quoted or unquoted x/y-axis titles', status: 'supported' }, { id: 'xychart.bar-line-series', label: 'ordered bar and line series', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'xychart.advanced', label: 'front-matter configuration, data labels, named series legends, and theme variables', status: 'unsupported' }] }; }
+function partialQuadrant() { return { diagramType: 'quadrant', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'quadrant.axes', label: 'title, axis labels, and quadrant captions', status: 'supported' }, { id: 'quadrant.points', label: 'normalized [0, 1] coordinate points', status: 'supported' }, { id: 'quadrant.point-styling', label: 'direct radius, color, stroke-color, and stroke-width point styles', status: 'supported' }, { id: 'quadrant.point-links', label: 'point-to-point connectors (A --> B) accepted; endpoints render, connector line not drawn', status: 'supported' }, { id: 'quadrant.classes', label: 'classDef definitions (color or fill) and leading or trailing :::class point references', status: 'supported' }, { id: 'quadrant.config', label: 'leading frontmatter for chartWidth and chartHeight (256–2048) and opaque quadrant text fills', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'quadrant.advanced', label: 'other front-matter options and theme variables', status: 'unsupported' }] }; }
+function partialXyChart() { return { diagramType: 'xychart', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'xychart.categorical-axis', label: 'categorical x-axis labels (with optional titles) and numeric y-axis ranges', status: 'supported' }, { id: 'xychart.numeric-axis', label: 'numeric x-axis ranges and auto y-axis ranges from data', status: 'supported' }, { id: 'xychart.horizontal', label: 'horizontal XY chart orientation', status: 'supported' }, { id: 'xychart.axis-titles', label: 'quoted or unquoted x/y-axis titles', status: 'supported' }, { id: 'xychart.bar-line-series', label: 'ordered bar/line series, named legends, and quoted line-point annotations', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'xychart.advanced', label: 'front-matter configuration, per-bar annotations, and theme variables', status: 'unsupported' }] }; }
 function partialArchitecture() { return { diagramType: 'architecture', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'architecture.service', label: 'services with an optional icon (`cloud`, `database`, `disk`, `internet`, `server` glyphs; other names show `?`), optional icon text, optional title, and `in <group>` membership', status: 'supported' }, { id: 'architecture.relationship', label: 'relationships between services and groups: `--`, `-->`, `<--`, `<-->`, an optional `-[title]` label, and `{group}` ends that attach to the enclosing group border', status: 'supported' }, { id: 'architecture.groups', label: 'group containers rendered as labeled boxes with an optional title icon, nested through `in <parent>`; an empty group is a dashed box', status: 'supported' }, { id: 'architecture.junctions', label: 'junction nodes, including `in <group>` membership', status: 'supported' }, { id: 'architecture.align', label: 'align row/column hints parsed and recorded; the delegated layout does not enforce them (non-blocking warning)', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description; the `title` directive is kept as metadata and not drawn', status: 'supported' }], unsupportedSyntax: [{ id: 'architecture.advanced', label: 'configuration, icon packs beyond the five built-in glyphs, and enforced port sides (lines attach where the layout routes them)', status: 'unsupported' }] }; }
-function partialBlock() { return { diagramType: 'block', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'block.grid', label: '`block` flows cells and spaces across lines and wraps at `columns N`; `block-beta` keeps one row per source line', status: 'supported' }, { id: 'block.leafShape', label: 'quoted rounded, stadium, subroutine, cylinder, circle, double circle, diamond and hexagon cells in canonical block grids', status: 'supported' }, { id: 'block.nested', label: 'named and anonymous composite blocks (`block:id["Label"][:span] ... end`), written across lines or inline on one (`block:g A B end`), that own their nested columns, rows, and spans', status: 'supported' }, { id: 'block.relationship', label: 'direct -- and --> relationships between declared blocks at any nesting depth, on their own line or after the cells they name', status: 'supported' }], unsupportedSyntax: [{ id: 'block.advanced', label: 'other arrows, edge labels, other shapes, classes, styles, and configuration', status: 'unsupported' }] }; }
+function partialBlock() { return { diagramType: 'block', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'block.grid', label: '`block` flows cells and spaces across lines and wraps at `columns N`; `block-beta` keeps one row per source line', status: 'supported' }, { id: 'block.leafShape', label: 'quoted rounded, stadium, subroutine, cylinder, circle, double circle, diamond and hexagon cells in canonical block grids', status: 'supported' }, { id: 'block.nested', label: 'named and anonymous composite blocks (`block:id["Label"][:span] ... end`), written across lines or inline on one (`block:g A B end`), that own their nested columns, rows, and spans', status: 'supported' }, { id: 'block.relationship', label: 'direct -- and --> relationships between declared blocks at any nesting depth, on their own line or after the cells they name', status: 'supported' }, { id: 'block.edgeCaption', label: 'canonical block quoted captions on --> links (legacy block-beta unchanged)', status: 'supported' }], unsupportedSyntax: [{ id: 'block.advanced', label: 'other arrows, unquoted/legacy edge labels, other shapes, classes, styles, and configuration', status: 'unsupported' }] }; }
 function partialKanban() { return { diagramType: 'kanban', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'kanban.columns', label: 'ordered columns with bracketed or bare labels (ASCII or non-ASCII identifiers)', status: 'supported' }, { id: 'kanban.tasks', label: 'space-indented tasks within columns', status: 'supported' }, { id: 'kanban.metadata', label: 'task `@{ }` metadata: ticket on the card label, assigned/priority as a subtitle line (unknown keys ignored with a warning)', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'kanban.advanced', label: 'YAML configuration, ticketBaseUrl, custom styles, and metadata keys beyond `ticket`', status: 'unsupported' }] }; }
-function partialTreemap() { return { diagramType: 'treemap', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'treemap.hierarchy', label: 'quoted category hierarchy indented by a consistent space step (depth is relative)', status: 'supported' }, { id: 'treemap.leaf-value', label: 'positive numeric leaf values', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'treemap.advanced', label: 'YAML configuration, classes, and styles', status: 'unsupported' }] }; }
-function partialRadar() { return { diagramType: 'radar', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'radar.axes', label: 'three or more named axes', status: 'supported' }, { id: 'radar.curves', label: 'finite numeric curves with matching axis values', status: 'supported' }, { id: 'radar.range', label: 'title and min/max numeric range', status: 'supported' }, { id: 'radar.graticule', label: 'graticule circle or polygon ring shape with ticks count', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'radar.advanced', label: 'YAML configuration, classes, styles, and showLegend legends', status: 'unsupported' }] }; }
-function partialPacket() { return { diagramType: 'packet', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'packet.bit-range', label: 'ordered absolute start-end bit ranges', status: 'supported' }, { id: 'packet.sequential-width', label: 'ordered +width bit fields', status: 'supported' }, { id: 'packet.title', label: 'optional packet title', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'packet.advanced', label: 'YAML configuration, classes, and styles', status: 'unsupported' }] }; }
-function partialVenn() { return { diagramType: 'venn', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'venn.set', label: 'two or more named sets with optional display labels', status: 'supported' }, { id: 'venn.union', label: 'labeled unions of declared sets', status: 'supported' }, { id: 'venn.title', label: 'optional title', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'venn.advanced', label: 'sizes, text annotations, and custom configuration', status: 'unsupported' }] }; }
+function partialTreemap() { return { diagramType: 'treemap', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'treemap.hierarchy', label: 'quoted category hierarchy indented by a consistent space step (depth is relative)', status: 'supported' }, { id: 'treemap.leaf-value', label: 'positive numeric leaf values', status: 'supported' }, { id: 'treemap.style', label: 'per-node :::class and classDef fill, color, stroke, and stroke-width', status: 'supported' }, { id: 'treemap.config', label: 'leading frontmatter with forest palette, constrained outer padding, and selected fixed/currency/percentage value formats', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'treemap.advanced', label: 'other YAML options and unsupported styling directives', status: 'unsupported' }] }; }
+function partialRadar() { return { diagramType: 'radar', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'radar.axes', label: 'three or more named axes', status: 'supported' }, { id: 'radar.curves', label: 'finite numeric curves with matching axis values', status: 'supported' }, { id: 'radar.range', label: 'title and min/max numeric range', status: 'supported' }, { id: 'radar.title-header', label: 'leading scalar title frontmatter', status: 'supported' }, { id: 'radar.legend', label: 'visible native series legend with showLegend true/false', status: 'supported' }, { id: 'radar.graticule', label: 'graticule circle or polygon ring shape with ticks count', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'radar.advanced', label: 'advanced YAML settings, classes and custom styles', status: 'unsupported' }] }; }
+function partialPacket() { return { diagramType: 'packet', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'packet.bit-range', label: 'single bit or ordered absolute start-end bit ranges', status: 'supported' }, { id: 'packet.sequential-width', label: 'ordered +width bit fields', status: 'supported' }, { id: 'packet.title', label: 'optional packet title in the header or body', status: 'supported' }, { id: 'packet.bit-layout', label: 'bit order, numbers, and integer bits per row (1–128) in config.packet', status: 'supported' }, { id: 'packet.start-color', label: 'one opaque theme color for each segment’s visually leading bit number', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'packet.advanced', label: 'other YAML configuration, classes, and styles', status: 'unsupported' }] }; }
+function partialVenn() { return { diagramType: 'venn', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'venn.set', label: 'two or more named sets with optional display labels', status: 'supported' }, { id: 'venn.union', label: 'labeled unions of declared sets', status: 'supported' }, { id: 'venn.weighted-pair', label: 'two explicit positive set sizes and an optional numeric overlap, encoded in relative area', status: 'supported' }, { id: 'venn.region-notes', label: 'indented text notes attached to their set or intersection, with a keyed legend fallback', status: 'supported' }, { id: 'venn.title', label: 'optional title', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'venn.advanced', label: 'weighted layouts for three or more sets, custom styles and configuration', status: 'unsupported' }] }; }
 function partialSwimlanes() { return { diagramType: 'swimlanes', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'swimlanes.basic-lanes', label: 'top-level subgraph lanes with optional labels', status: 'supported' }, { id: 'swimlanes.nodes', label: 'square-bracket lane nodes', status: 'supported' }, { id: 'swimlanes.edges', label: 'directed edges with optional pipe labels', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'swimlanes.advanced', label: 'configuration, nested lanes, classes, styles, and advanced shapes', status: 'unsupported' }] }; }
-function partialTreeview() { return { diagramType: 'treeview', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'treeview.indent', label: 'space-indented hierarchy beneath tree', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'treeview.advanced', label: 'configuration, styles, icons, and custom shapes', status: 'unsupported' }] }; }
+function partialTreeview() { return { diagramType: 'treeview', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'treeview.indent', label: 'space-indented hierarchy beneath tree', status: 'supported' }, { id: 'treeview.directory', label: 'official treeView-beta with indentation or box drawing, filenames, descriptions and built-in highlight', status: 'supported' }, { id: 'treeview.icons', label: 'boolean treeView.showIcons and explicit built-in file/folder/none icons', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'treeview.advanced', label: 'other configuration, custom styles/shapes and external icon packs', status: 'unsupported' }] }; }
 function partialIshikawa() { return { diagramType: 'ishikawa', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'ishikawa.indent', label: 'indented effect, categories, and nested causes', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'ishikawa.advanced', label: 'custom styling', status: 'unsupported' }] }; }
 function partialEventModeling() { return { diagramType: 'event-modeling', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'event-modeling.timeframe', label: 'ordered tf/timeframe and rf/resetframe entity frames', status: 'supported' }, { id: 'event-modeling.entities', label: 'ui, processor, command, readmodel, and event entity types', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'event-modeling.advanced', label: 'data-block rendering, configuration, classes, and styles', status: 'unsupported' }] }; }
-function partialWardley() { return { diagramType: 'wardley', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'wardley.components', label: 'coordinate-based anchor and component declarations', status: 'supported' }, { id: 'wardley.dependencies', label: 'direct dependencies between declared components', status: 'supported' }, { id: 'wardley.title', label: 'optional map title', status: 'supported' }, { id: 'wardley.evolution', label: 'evolve Component target [Label] drawn as a dashed arrow along the evolution axis', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'wardley.advanced', label: 'pipelines, notes, annotations, strategies, decorators, custom stages, configuration, classes, and styles', status: 'unsupported' }] }; }
+function partialRailroad() {
+    return { diagramType: 'railroad', status: 'partial',
+        supportedSyntax: [
+            { id: 'railroad.ebnf', label: 'EBNF terminals, rule references, ordered sequences and alternatives', status: 'supported' },
+            { id: 'railroad.quantifier', label: 'postfix ?, + and * on single terminals, references or groups with bypass and return tracks', status: 'supported' },
+            { id: 'railroad.groups', label: 'parenthesized choice, ordered composition and nested groups', status: 'supported' },
+            { id: 'railroad.iso-groups', label: 'ISO square bracket optionals and brace repetitions, including mixed nesting with parenthesized EBNF', status: 'supported' },
+            { id: 'railroad.title', label: 'quoted standalone title', status: 'supported' },
+            { id: 'acc.accessibility', label: 'accessible name and description via accTitle and accDescr', status: 'supported' },
+        ],
+        unsupportedSyntax: [
+            { id: 'railroad.dialect', label: 'ABNF, PEG, constructor notation and advanced EBNF operators', status: 'unsupported' },
+            { id: 'railroad.configuration', label: 'diagram-specific settings and custom styling', status: 'unsupported' },
+        ],
+    };
+}
+function detectUnsupportedRailroadFeatures(source) {
+    const lines = linesWithRanges$1(source);
+    let frontMatter = false;
+    for (const line of lines) {
+        const text = line.text.trim();
+        if (text === '---') {
+            frontMatter = !frontMatter;
+            continue;
+        }
+        if (frontMatter) {
+            if (/^config\s*:/.test(text))
+                return [unsupportedSyntax('railroad.configuration', line, 'Railroad configuration is not supported yet.', 'error')];
+            continue;
+        }
+        if (/^railroad(?:-(?:ebnf|abnf|peg))?-beta$/.test(text)) {
+            return text === 'railroad-ebnf-beta' ? [] : [
+                unsupportedSyntax('railroad.dialect', line, 'Only Railroad EBNF is supported; ABNF, PEG and constructor notation are not supported yet.', 'error'),
+            ];
+        }
+    }
+    return [];
+}
+function partialWardley() { return { diagramType: 'wardley', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'wardley.components', label: 'coordinate-based anchor and component declarations', status: 'supported' }, { id: 'wardley.dependencies', label: 'direct dependencies between declared components', status: 'supported' }, { id: 'wardley.flow-links', label: 'wardley-beta flow direction, dashed dependencies, and plain-text link captions', status: 'supported' }, { id: 'wardley.label-offset', label: 'wardley-beta signed component or anchor caption offsets in drawing units, independent of the authored location', status: 'supported' }, { id: 'wardley.notes', label: 'wardley-beta quoted contextual notes at authored visibility and evolution coordinates', status: 'supported' }, { id: 'wardley.title', label: 'optional map title', status: 'supported' }, { id: 'wardley.evolution', label: 'evolve Component target [Label] drawn as a dashed arrow along the evolution axis', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'wardley.advanced', label: 'pipelines, numbered annotations, strategies, decorators, custom stages, configuration, classes, and styles', status: 'unsupported' }] }; }
 function partialCynefin() { return { diagramType: 'cynefin', status: 'partial', supportedSyntax: [{ ...HTML_LABEL_LINE_BREAKS }, { id: 'cynefin.domains', label: 'the five fixed domains with quoted items', status: 'supported' }, { id: 'cynefin.transitions', label: 'directed transitions with optional quoted labels', status: 'supported' }, { id: 'cynefin.title', label: 'optional framework title', status: 'supported' }, { id: 'acc.accessibility', label: 'accTitle and accDescr directives surfaced as the SVG accessible name and description', status: 'supported' }], unsupportedSyntax: [{ id: 'cynefin.advanced', label: 'custom appearance, classes, and styles', status: 'unsupported' }] }; }
 function detectUnsupportedSwimlaneFeatures(source) {
     const features = [];
@@ -8536,7 +13053,11 @@ function detectUnsupportedSwimlaneFeatures(source) {
 }
 function detectUnsupportedWardleyFeatures(source) {
     const features = [];
+    const beta = /^\s*wardley-beta\s*$/m.test(source);
     for (const line of linesWithRanges$1(source)) {
+        // Note text is quoted and strictly parsed, not interpreted as diagram directives.
+        if (beta && /^\s*note(?:\s|$)/.test(line.text))
+            continue;
         // `evolve Component 0.85 [Label]` is supported (dashed arrow along the
         // evolution axis); pipelines, annotations, strategies, and styling stay
         // unsupported.
@@ -9005,12 +13526,80 @@ class XMermaid {
         if (unsupportedSyntaxBlockingDiagnostic) {
             throw new XMermaidError('RENDER_ERROR', unsupportedSyntaxBlockingDiagnostic.message, { diagnostics }, diagnostics);
         }
-        const layout = await this.renderLayout(source, options.layoutConfig ?? this.layoutConfig, options.wasm);
+        const grid = readExplicitGrid(source);
+        const demand = (message) => {
+            const diagnostic = {
+                code: 'unsupported_syntax', featureId: 'grid.layout', severity: 'error',
+                message, range: grid?.range ?? null,
+            };
+            const reasons = [...diagnostics, ...mapDiagnosticsToOriginal([diagnostic], normalized.offsetMap)];
+            throw new XMermaidError('RENDER_ERROR', message, { diagnostics: reasons }, reasons);
+        };
+        if (grid?.error)
+            demand(grid.error);
+        if (grid && !['flowchart', 'state', 'class', 'er'].includes(support.diagramType)) {
+            demand('Grid placement currently supports explicit flat Flowchart, State, Class, and ER diagrams.');
+        }
+        const activeConfig = options.layoutConfig ?? this.layoutConfig;
+        let layout = await this.renderLayout(source, activeConfig, options.wasm);
+        if (support.diagramType === 'flowchart') {
+            const frames = layout.subgraph_boxes ?? [];
+            const groups = frames.filter(box => box.unapplied_direction);
+            const inherited = frames.filter(box => box.member_direction_inherited);
+            if (inherited.length) {
+                const scopes = inherited.slice(0, 8).map(box => box.id + ' (' + box.member_direction_inherited + ')').join(', ');
+                const extra = inherited.length > 8 ? ' and ' + (inherited.length - 8) + ' more' : '';
+                diagnostics.push({
+                    code: 'layout_error', featureId: 'flowchart.subgraph-direction-inherited', severity: 'info', range: null,
+                    message: 'Outside links to a group member use the surrounding graph direction: ' + scopes + extra + '.',
+                });
+            }
+            if (groups.length) {
+                const scopes = groups.slice(0, 8).map(box => box.id + ' (' + box.unapplied_direction + ')').join(', ');
+                const extra = groups.length > 8 ? ' and ' + (groups.length - 8) + ' more' : '';
+                diagnostics.push({
+                    code: 'layout_error', featureId: 'flowchart.subgraph-direction', severity: 'warning', range: null,
+                    message: 'Local directions are preserved in source but are not applied to this preview: ' + scopes + extra + '.',
+                });
+            }
+        }
+        if (grid) {
+            const target = placeExplicitGrid(layout, grid, activeConfig?.padding ?? 40);
+            if (typeof target === 'string')
+                demand(target);
+            else
+                layout = target;
+        }
         // The source-level %%{init}%% directive wins over an explicit theme,
         // matching Mermaid's directive-over-config precedence.
         const themeOverride = resolveSourceTheme(source) ?? options.theme;
         const renderer = themeOverride ? new SVGRenderer(themeOverride) : this.renderer;
         const svg = renderer.render(layout, support.diagramType);
+        if (grid)
+            svg.setAttribute('data-xmermaid-layout', 'grid');
+        if (svg.hasAttribute('data-er-caption-collisions'))
+            diagnostics.push({
+                code: 'layout_error',
+                featureId: 'er.caption-occlusion',
+                range: null,
+                severity: 'warning',
+                message: 'An ER caption can obscure a cardinality marker; no clear local label path was found.',
+            });
+        if (svg.hasAttribute('data-c4-style-overlap'))
+            diagnostics.push({
+                code: 'layout_error', featureId: 'c4.offset-label-overlap', severity: 'warning', range: null,
+                message: 'An authored C4 relationship offset still overlaps an element. The source offset is retained.',
+            });
+        if (svg.querySelector('[data-c4-node-caption-shortened]'))
+            diagnostics.push({
+                code: 'layout_error', featureId: 'c4.node-caption-overflow', severity: 'warning', range: null,
+                message: 'A C4 node caption was shortened to fit; its full content remains in the SVG tooltip.',
+            });
+        if (svg.querySelector('[data-c4-heading-shortened]'))
+            diagnostics.push({
+                code: 'layout_error', featureId: 'c4.heading-overflow', severity: 'warning', range: null,
+                message: 'A C4 boundary heading was shortened to fit; its full content remains in the SVG tooltip.',
+            });
         if (securityPolicy.sanitizeSvg) {
             sanitizeSvgElement(svg);
         }
@@ -9464,6 +14053,11 @@ function parseFlowchartToGraph(source) {
     };
 }
 function flowchartAstToGraph(ast) {
+    const scopes = new Map();
+    const scoped = visitGroupWrites(ast.subgraphs, [], (group, path) => {
+        for (const index of group.write_scope?.direct ?? [])
+            scopes.set(index, path);
+    });
     return {
         direction: ast.direction,
         nodes: ast.nodes.map(node => ({
@@ -9478,6 +14072,10 @@ function flowchartAstToGraph(ast) {
             ...(edge.label ? { label: edge.label } : {}),
             style: edge.style,
             min_length: edge.min_length,
+            ...(edge.start_marker ? { start_marker: edge.start_marker } : {}),
+            ...(edge.end_marker || edge.style === 'dotted' || edge.style === 'thick'
+                ? { end_marker: edge.end_marker ?? null } : {}),
+            ...(scoped ? { scope: scopes.get(index) ?? [] } : {}),
         })),
         subgraphs: cloneSubgraphs(ast.subgraphs),
     };
@@ -9617,6 +14215,7 @@ function applyVisualEdit(model, edit) {
                         ...(edit.label ? { label: edit.label } : {}),
                         style: 'arrow',
                         min_length: 1,
+                        ...(model.subgraphs.some(group => group.write_scope) ? { scope: [] } : {}),
                     }],
             };
         case 'remove-edge':
@@ -9632,20 +14231,52 @@ function applyVisualEdit(model, edit) {
     }
 }
 function serializeFlowchart(model) {
-    const connected = new Set();
     const declared = new Set();
-    const emittedEdges = new Set();
+    const connected = new Set();
     const lines = [`flowchart ${model.direction}`];
-    for (const subgraph of model.subgraphs) {
-        writeSubgraph(lines, model, subgraph, declared, connected, emittedEdges, '  ');
-    }
-    for (const edge of model.edges) {
-        if (emittedEdges.has(edge.id))
-            continue;
-        connected.add(edge.from);
-        connected.add(edge.to);
-        lines.push(`  ${formatEdge(model, edge, declared)}`);
-    }
+    const routes = resolveWriteScopes(model);
+    const write = (scope, children, indent, current) => {
+        // Keep the authored member order. Where the local edges already state
+        // its final portion, don't repeat those declarations unnecessarily.
+        const members = current?.nodes ?? [];
+        const owned = routes.filter(route => sameScope(scope, route.scope));
+        const recalled = [...new Set(owned.flatMap(({ edge }) => [edge.from, edge.to]))];
+        const prefix = members.length - recalled.length;
+        const explicitMembers = prefix >= 0 && recalled.every((id, index) => id === members[prefix + index])
+            ? members.slice(0, prefix) : members;
+        for (const id of explicitMembers) {
+            lines.push(`${indent}${formatNodeRef(model, id, declared)}`);
+        }
+        const events = [];
+        for (const [order, route] of routes.entries()) {
+            if (sameScope(scope, route.scope))
+                events.push({ order, edge: route.edge });
+        }
+        for (const [index, child] of children.entries()) {
+            const path = [...scope, index];
+            const first = routes.findIndex(r => scopeContains(path, r.scope));
+            const order = first < 0 ? child.write_scope?.start ?? routes.length : first;
+            events.push({ order, child, scope: path });
+        }
+        // At equal edge ordinals, empty groups open before the next edge.
+        events.sort((a, b) => a.order - b.order || Number(!!b.child) - Number(!!a.child));
+        for (const event of events) {
+            if (event.child) {
+                lines.push(`${indent}${formatGroupHeader(event.child)}`);
+                const local = event.child.direction;
+                if (local && /^(TD|TB|BT|LR|RL)$/.test(local))
+                    lines.push(indent + '  direction ' + local);
+                write(event.scope, event.child.subgraphs, indent + '  ', event.child);
+                lines.push(`${indent}end`);
+            }
+            else if (event.edge) {
+                connected.add(event.edge.from);
+                connected.add(event.edge.to);
+                lines.push(`${indent}${formatEdge(model, event.edge, declared)}`);
+            }
+        }
+    };
+    write([], model.subgraphs, '  ');
     const subgraphNodes = nodesInSubgraphs(model.subgraphs);
     for (const node of model.nodes) {
         if (!connected.has(node.id) && !subgraphNodes.has(node.id)) {
@@ -9653,6 +14284,39 @@ function serializeFlowchart(model) {
         }
     }
     return lines.join('\n');
+}
+function formatGroupHeader(group) {
+    if (group.id && group.id === group.title)
+        return `subgraph ${group.id}`;
+    const title = group.title.replace(/[\[\]&#<>"\u0060\\\r\n]/gu, char => char === '\n' ? '<br/>' : char === '\r' ? '' : `&#${char.codePointAt(0)};`);
+    return `subgraph ${group.id ?? ''}[${title}]`;
+}
+function visitGroupWrites(groups, scope, visit) {
+    let found = false;
+    for (const [index, group] of groups.entries()) {
+        const path = [...scope, index];
+        visit(group, path);
+        const nested = visitGroupWrites(group.subgraphs, path, visit);
+        found = found || !!group.write_scope || nested;
+    }
+    return found;
+}
+function scopeContains(parent, child) {
+    return parent.length <= child.length && parent.every((part, index) => part === child[index]);
+}
+function sameScope(a, b) {
+    return a.length === b.length && scopeContains(a, b);
+}
+function resolveWriteScopes(model) {
+    const groups = [];
+    visitGroupWrites(model.subgraphs, [], (group, scope) => {
+        groups.push({ scope, members: nodesInSubgraphs([group]) });
+    });
+    groups.sort((a, b) => b.scope.length - a.scope.length);
+    return model.edges.map(edge => ({
+        edge,
+        scope: edge.scope ?? groups.find(group => group.members.has(edge.from) && group.members.has(edge.to))?.scope ?? [],
+    }));
 }
 function upsertNode(nodes, id, label) {
     const existing = nodes.get(id);
@@ -9693,6 +14357,89 @@ function formatNodeDeclaration(node) {
             return `${node.id}[/${label}/]`;
         case 'trapezoid':
             return `${node.id}[\\${label}\\]`;
+        case 'parallelogram_left':
+        case 'trapezoid_top':
+        case 'left_notched_rectangle':
+        case 'data_store':
+        case 'text_block':
+        case 'card':
+        case 'lined_process':
+        case 'divided_process':
+        case 'window_pane':
+        case 'tagged_process':
+        case 'document':
+        case 'lined_document':
+        case 'stacked_document':
+        case 'tagged_document':
+        case 'flipped_triangle':
+        case 'sloped_rectangle':
+        case 'stacked_process':
+        case 'paper_tape':
+        case 'small_start':
+        case 'framed_stop':
+        case 'filled_junction':
+        case 'crossed_summary':
+        case 'flow_fork_join':
+        case 'delay_cap':
+        case 'direct_storage':
+        case 'lined_disk':
+        case 'curved_display':
+        case 'collate_hourglass':
+        case 'brace_left':
+        case 'brace_right':
+        case 'brace_pair':
+        case 'lightning_bolt':
+        case 'extract_triangle':
+        case 'loop_limit':
+        case 'stored_data': {
+            const name = {
+                parallelogram_left: 'lean-l',
+                trapezoid_top: 'trap-t',
+                left_notched_rectangle: 'odd',
+                data_store: 'datastore',
+                text_block: 'text',
+                card: 'notch-rect',
+                lined_process: 'lin-rect',
+                divided_process: 'div-rect',
+                window_pane: 'win-pane',
+                tagged_process: 'tag-rect',
+                document: 'doc',
+                lined_document: 'lin-doc',
+                stacked_document: 'docs',
+                tagged_document: 'tag-doc',
+                flipped_triangle: 'flip-tri',
+                sloped_rectangle: 'sl-rect',
+                stacked_process: 'st-rect',
+                paper_tape: 'flag',
+                small_start: 'sm-circ',
+                framed_stop: 'fr-circ',
+                filled_junction: 'f-circ',
+                crossed_summary: 'cross-circ',
+                flow_fork_join: 'fork',
+                delay_cap: 'delay',
+                direct_storage: 'h-cyl',
+                lined_disk: 'lin-cyl',
+                curved_display: 'curv-trap',
+                collate_hourglass: 'hourglass',
+                brace_left: 'brace',
+                brace_right: 'brace-r',
+                brace_pair: 'braces',
+                lightning_bolt: 'bolt',
+                extract_triangle: 'tri',
+                loop_limit: 'notch-pent',
+                stored_data: 'bow-rect',
+            }[node.shape];
+            const encoded = node.label.replace(/[&#"{} ,\\\r\n]/gu, char => {
+                if (char === ' ')
+                    return ' ';
+                if (char === '\n')
+                    return '<br/>';
+                if (char === '\r')
+                    return '';
+                return `&#${char.codePointAt(0)};`;
+            });
+            return `${node.id}@{ shape: ${name}, label: "${encoded}" }`;
+        }
         case 'asymmetric':
             return `${node.id}>${label}]`;
         case 'cylinder':
@@ -9706,46 +14453,33 @@ function formatEdge(model, edge, declared) {
     return `${formatNodeRef(model, edge.from, declared)} ${formatEdgeOperator(edge)} ${formatNodeRef(model, edge.to, declared)}`;
 }
 function formatEdgeOperator(edge) {
-    const operator = edgeOperator(edge.style);
+    const operator = edgeOperator(edge);
     if (!edge.label)
         return operator;
     return `${operator}|${edge.label.replace(/\|/g, '\\|')}|`;
 }
-function edgeOperator(style) {
-    switch (style) {
-        case 'line':
-            return '---';
-        case 'dotted':
-            return '-.->';
-        case 'thick':
-            return '==>';
-        case 'invisible':
-            return '~~~';
-        case 'arrow':
-        default:
-            return '-->';
-    }
+function endMarker(edge) {
+    if (edge.end_marker !== undefined)
+        return edge.end_marker;
+    return edge.style === 'dotted' || edge.style === 'thick' ? 'arrow' : null;
 }
-function writeSubgraph(lines, model, subgraph, declared, connected, emittedEdges, indent) {
-    lines.push(`${indent}subgraph ${subgraph.title}`);
-    const subgraphNodeIds = nodesInSubgraphs([subgraph]);
-    for (const edge of model.edges) {
-        if (subgraphNodeIds.has(edge.from) && subgraphNodeIds.has(edge.to)) {
-            connected.add(edge.from);
-            connected.add(edge.to);
-            emittedEdges.add(edge.id);
-            lines.push(`${indent}  ${formatEdge(model, edge, declared)}`);
-        }
-    }
-    for (const nodeId of subgraph.nodes) {
-        if (!connected.has(nodeId)) {
-            lines.push(`${indent}  ${formatNodeRef(model, nodeId, declared)}`);
-        }
-    }
-    for (const child of subgraph.subgraphs) {
-        writeSubgraph(lines, model, child, declared, connected, emittedEdges, `${indent}  `);
-    }
-    lines.push(`${indent}end`);
+function circleOrCross(marker) {
+    return marker === 'circle' ? 'o' : marker === 'cross' ? 'x' : '';
+}
+function edgeOperator(edge) {
+    const { style, min_length: min, start_marker: start } = edge;
+    const end = endMarker(edge);
+    // Bound caller-provided models. A different length still fails the roundtrip gate.
+    const length = Number.isSafeInteger(min) && min >= 1 && min <= 4096 ? min : 1;
+    const prefix = start === 'arrow' ? '<' : circleOrCross(start);
+    const shaft = style === 'invisible' ? '~~~'
+        : style === 'dotted' ? '-.' + '-'.repeat(length)
+            : (style === 'thick' ? '=' : '-').repeat(length + 1);
+    const arrow = style === 'arrow' || (end === 'arrow' && (style === 'thick' || style === 'dotted')) ? '>' : '';
+    const tail = circleOrCross(end);
+    // Only solid/thick, non-arrow endings can absorb o/x into the shaft token.
+    const separate = arrow || style === 'dotted' || style === 'invisible';
+    return prefix + shaft + arrow + (tail && separate ? ' ' : '') + tail;
 }
 function nodesInSubgraphs(subgraphs) {
     const nodes = new Set();
@@ -9776,6 +14510,11 @@ function cloneModel(model) {
 function cloneSubgraphs(subgraphs) {
     return subgraphs.map(subgraph => ({
         title: subgraph.title,
+        ...(subgraph.id ? { id: subgraph.id } : {}),
+        ...(subgraph.direction ? { direction: subgraph.direction } : {}),
+        ...(subgraph.write_scope ? { write_scope: {
+                start: subgraph.write_scope.start, direct: [...subgraph.write_scope.direct],
+            } } : {}),
         nodes: [...subgraph.nodes],
         subgraphs: cloneSubgraphs(subgraph.subgraphs),
     }));
@@ -9803,6 +14542,9 @@ function normalizeModel(model) {
             ...(edge.label ? { label: edge.label } : {}),
             style: edge.style,
             min_length: edge.min_length,
+            start_marker: edge.start_marker,
+            end_marker: endMarker(edge),
+            scope: edge.scope ?? [],
         })),
         subgraphs: normalizeSubgraphs(model.subgraphs),
     };
@@ -9810,6 +14552,8 @@ function normalizeModel(model) {
 function normalizeSubgraphs(subgraphs) {
     return subgraphs.map(subgraph => ({
         title: subgraph.title,
+        ...(subgraph.id ? { id: subgraph.id } : {}),
+        ...(subgraph.direction ? { direction: subgraph.direction } : {}),
         nodes: [...subgraph.nodes],
         subgraphs: normalizeSubgraphs(subgraph.subgraphs),
     }));
@@ -10772,12 +15516,17 @@ function __wbg_get_imports() {
             const ret = arg0;
             return ret;
         },
-        __wbindgen_cast_0000000000000002: function(arg0, arg1) {
+        __wbindgen_cast_0000000000000002: function(arg0) {
+            // Cast intrinsic for `I64 -> Externref`.
+            const ret = arg0;
+            return ret;
+        },
+        __wbindgen_cast_0000000000000003: function(arg0, arg1) {
             // Cast intrinsic for `Ref(String) -> Externref`.
             const ret = getStringFromWasm0(arg0, arg1);
             return ret;
         },
-        __wbindgen_cast_0000000000000003: function(arg0) {
+        __wbindgen_cast_0000000000000004: function(arg0) {
             // Cast intrinsic for `U64 -> Externref`.
             const ret = BigInt.asUintN(64, arg0);
             return ret;
