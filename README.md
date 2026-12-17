@@ -277,7 +277,7 @@ QuickLook.Plugin.MarkdownViewerPlus/
 │  ├─ assets/                        # 站点样式与脚本
 │  ├─ images/                        # 截图、徽章与社交分享封面
 │  ├─ samples/                       # 在线示例文档
-│  └─ plans/                         # 性能优化设计方案
+│  └─ plans/                         # 历史性能优化设计稿（2026-04-13）
 ├─ .github/workflows/pages.yml       # GitHub Pages 自动部署工作流
 ├─ Dependencies/                     # QuickLook 接口参考桩文件（不参与编译）
 ├─ build-package.ps1                 # 构建并生成 .qlplugin 安装包
@@ -285,7 +285,7 @@ QuickLook.Plugin.MarkdownViewerPlus/
 └─ QuickLook.Plugin.MarkdownViewerPlus.csproj
 ```
 
-历史设计文档见 [性能优化设计方案](docs/plans/2026-04-13-markdown-plugin-design.md)。
+历史设计文档见 [性能优化设计方案（2026-04-13）](docs/plans/2026-04-13-markdown-plugin-design.md)。
 
 ## GitHub Pages 在线文档
 

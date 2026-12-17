@@ -1,4 +1,15 @@
-# QuickLook Markdown Plugin - 高性能优化设计方案
+# QuickLook Markdown Plugin - 高性能优化设计方案（历史设计稿）
+
+> **文档状态：历史设计稿（2026-04-13），已归档。** 本文记录当时的性能分析与规划方案；其中的 `WebViewManager`、多套 HTML 模板、`RenderStrategy` 等结构未按原计划实现，不应作为当前实现说明。
+>
+> 当前版本为 **v1.4.0（xmermaid 1.1.1）**。功能、安装、构建和测试信息请以 [README](../../README.md) 和 [GitHub Pages 在线文档](https://evangwt.github.io/QuickLook.Plugin.MarkdownViewerPlus/) 为准。
+
+**与当前实现的对应（2026-12-17）：**
+
+- 入口：`Plugin.cs` → `UI/MarkdownPanel.xaml.cs`（单个 WebView2 面板，虚拟源 `https://markdown.quicklook.invalid`）。
+- 资源：`Core/ResourceLoader.cs` 读取嵌入资源与文档目录图片；`Resources/js/preview.js` 按需加载 markdown-it、DOMPurify、highlight.js、MathJax 4.0.6 与 xmermaid 1.1.1 / Mermaid.js 双引擎。
+- 文件读取：`Memory/SafeBuffer.cs` 限制 500,000 字节并检测编码。
+- 当前版本：v1.4.0（程序集 1.4.0.0）；xmermaid 1.1.1 覆盖 32 类原生图表（含 `usecase`、`railroad`）。
 
 ## 概述
 
