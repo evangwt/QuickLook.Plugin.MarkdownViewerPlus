@@ -2,11 +2,13 @@
 
 **Windows QuickLook 的离线 Markdown 预览插件** — 选中文件按空格，即可在同一页查看目录、Mermaid 图表、MathJax 公式、表格、代码高亮和本地图片。
 
-[在线文档（GitHub Pages）](https://evangwt.github.io/QuickLook.Plugin.MarkdownViewerPlus/) · [下载 v1.3.0](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus/releases/latest) · [GitHub 仓库](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus) · [安装](#安装) · [使用](#使用) · [常见问题](#常见问题faq)
+> 安装后必须完全退出并重新启动 QuickLook。1.3.0 升级到 1.4.0 时元数据 `Version` 从 5 提升到 6；若重启后仍显示内置 MarkdownViewer，请确认插件目录中 `QuickLook.Plugin.Metadata.config` 的 `Version` 为 6，`QuickLook.Plugin.MarkdownViewerPlus.dll` 的文件版本为 1.4.0.0。
 
-![平台：Windows 10/11](docs/images/badges/platform.svg) ![QuickLook 4.6](docs/images/badges/quicklook.svg) ![.NET Framework 4.6.2](docs/images/badges/dotnet.svg) ![隐私：100% 离线](docs/images/badges/offline.svg) [![版本 1.3.0](docs/images/badges/version.svg)](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus/releases/tag/v1.3.0)
+[在线文档（GitHub Pages）](https://evangwt.github.io/QuickLook.Plugin.MarkdownViewerPlus/) · [下载 v1.4.0](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus/releases/latest) · [GitHub 仓库](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus) · [安装](#安装) · [使用](#使用) · [常见问题](#常见问题faq)
 
-QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows QuickLook 的离线 Markdown 预览插件，适合快速查看项目 README、技术文档、API Blueprint（`.apib`）、MultiMarkdown（`.mmd`）和独立 Mermaid 图表文件。插件内置 markdown-it、DOMPurify、highlight.js、MathJax 与 xmermaid 1.0.0 / Mermaid.js 双引擎，支持侧栏目录、代码复制、明暗主题和相对路径本地图片；所有脚本、样式与 WASM 随插件分发，预览过程不发起网络请求。
+![平台：Windows 10/11](docs/images/badges/platform.svg) ![QuickLook 4.6](docs/images/badges/quicklook.svg) ![.NET Framework 4.6.2](docs/images/badges/dotnet.svg) ![隐私：100% 离线](docs/images/badges/offline.svg) [![版本 1.4.0](docs/images/badges/version.svg)](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus/releases/tag/v1.4.0)
+
+QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows QuickLook 的离线 Markdown 预览插件，适合快速查看项目 README、技术文档、API Blueprint（`.apib`）、MultiMarkdown（`.mmd`）和独立 Mermaid 图表文件。插件内置 markdown-it、DOMPurify、highlight.js、MathJax 与 xmermaid 1.1.1 / Mermaid.js 双引擎，支持侧栏目录、代码复制、明暗主题和相对路径本地图片；所有脚本、样式与 WASM 随插件分发，预览过程不发起网络请求。
 
 | 亮色主题 | 暗色主题 |
 | --- | --- |
@@ -38,7 +40,7 @@ QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows Qui
 | --- | --- |
 | **离线渲染** | 脚本、样式与 WASM 全部随插件分发，不依赖 CDN 或网络字体；预览过程不请求网络，只有点击 HTTP/HTTPS 链接时才会交给系统浏览器打开。 |
 | **Markdown 渲染** | 支持表格、任务列表、`[TOC]`、标题锚点、自动链接、原始 HTML（经白名单清理）和相对路径本地图片。 |
-| **双引擎 Mermaid 图表** | 主引擎 xmermaid 1.0.0 覆盖 Mermaid 11.16 的 30 类图表；类图、ER 图、状态图、Git 图、时间线和甘特图再尝试 Mermaid.js 以获得更接近官方的布局，失败时回退 xmermaid。支持独立 `.mermaid` 与 `.mmd` 文件。 |
+| **双引擎 Mermaid 图表** | 主引擎 xmermaid 1.1.1 覆盖 Mermaid 11.16.0 图表目录及原生扩展的 32 类图表；类图、ER 图、状态图、Git 图、时间线和甘特图再尝试 Mermaid.js 以获得更接近官方的布局，失败时回退 xmermaid。支持独立 `.mermaid` 与 `.mmd` 文件。 |
 | **MathJax 公式排版** | 支持 `$…$`、`$$…$$`、`\(…\)`、`\[…\]`，以 SVG 输出，不依赖在线字体。 |
 | **阅读交互** | 有标题时自动生成侧栏目录并随滚动高亮，窄窗口自动收起；代码块可一键复制，图表可切换源码与原始大小。 |
 | **明暗主题** | 跟随系统 `prefers-color-scheme` 自动切换，代码高亮、图表和目录同步适配。 |
@@ -75,7 +77,7 @@ QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows Qui
 
 ### 方式一：使用安装包
 
-1. 下载 [最新发布版 v1.3.0](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus/releases/tag/v1.3.0) 中的 `QuickLook.Plugin.MarkdownViewerPlus.qlplugin`。也可以克隆仓库后按[构建安装包](#构建安装包)自行生成 `dist\QuickLook.Plugin.MarkdownViewerPlus.qlplugin`。
+1. 下载 [最新发布版 v1.4.0](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus/releases/latest) 中的 `QuickLook.Plugin.MarkdownViewerPlus.qlplugin`。也可以克隆仓库后按[构建安装包](#构建安装包)自行生成 `dist\QuickLook.Plugin.MarkdownViewerPlus.qlplugin`。
 2. 在资源管理器中选中 `.qlplugin` 文件并按空格，在 QuickLook 中按提示安装；也可以使用下面的脚本方式。
 3. 完全退出 QuickLook 并重新启动，使新插件生效。
 
@@ -137,21 +139,21 @@ QuickLook.Plugin.MarkdownViewerPlus（MarkdownViewerPlus）是面向 Windows Qui
 
 在 `mermaid` 代码块中编写图表，也可以使用 `flowchart`、`sequence`、`class`、`state`、`er`、`gitGraph`、`gantt`、`pie`、`timeline`、`mindmap`、`journey`、`quadrantChart`、`requirementDiagram`、`kanban`、`architecture-beta`、`sankey-beta`、`xychart-beta`、`block-beta`、`packet-beta`、`radar-beta`、`C4Context`、`zenuml` 等语言名；当代码块缺少图表类型声明时，插件会根据语言名补全。
 
-主引擎 xmermaid 1.0.0 对齐 Mermaid 11.16.0 图表目录，覆盖 30 类图表：流程图、泳道图、时序图、类图、状态图、ER 图、用户旅程、甘特图、饼图、象限图、需求图、Git 图、C4、思维导图、时间线、ZenUML、桑基图、XY 图、块图、数据包图、看板、架构图、雷达图、事件建模、矩形树图、维恩图、石川图、Wardley 图、Cynefin 和树视图。其中流程图覆盖较深，用户旅程、甘特图和饼图完整支持，其余类型为部分支持；无法渲染的语法会给出诊断或回退到 Mermaid.js。
+主引擎 xmermaid 1.1.1 对齐 Mermaid 11.16.0 图表目录并扩展 32 类原生图表：流程图、泳道图、时序图、类图、状态图、ER 图、用户旅程、甘特图、饼图、象限图、需求图、Git 图、C4、思维导图、时间线、ZenUML、桑基图、XY 图、块图、数据包图、看板、架构图、雷达图、事件建模、矩形树图、维恩图、石川图、Wardley 图、Cynefin、树视图、usecase 和 railroad。其中流程图覆盖较深，用户旅程、甘特图和饼图支持核心语法，其余类型为部分支持；无法渲染的语法会给出诊断或回退到 Mermaid.js。
 
 | 图表类型 | 渲染策略 |
 | --- | --- |
-| 流程图、时序图、饼图、思维导图、旅程图、象限图、看板、架构图等 | 由 xmermaid 1.0.0 主渲染 |
-| 类图、ER 图、状态图、Git 图、时间线、甘特图 | xmermaid 1.0.0 渲染后，再尝试 Mermaid.js 以获得更接近官方布局的细节；Mermaid.js 失败时回退到 xmermaid 结果 |
+| 流程图、时序图、饼图、思维导图、旅程图、象限图、看板、架构图等 | 由 xmermaid 1.1.1 主渲染 |
+| 类图、ER 图、状态图、Git 图、时间线、甘特图 | xmermaid 1.1.1 渲染后，再尝试 Mermaid.js 以获得更接近官方布局的细节；Mermaid.js 失败时回退到 xmermaid 结果 |
 | 独立 `.mermaid` / `.mmd` 文件 | `.mermaid` 始终作为图表源码渲染；`.mmd` 自动判断是图表还是 MultiMarkdown 文档 |
 
 - 其他图表在 xmermaid 失败时会尝试 Mermaid.js；两个引擎都无法处理时，图表位置显示错误原因（有诊断信息时包含行列位置），同时保留可切换的源码，不影响文档其余部分。
 - 如果 xmermaid 的安全检查拦截了内容，不会再把内容交给 Mermaid.js 重试。
 - 图表 SVG 以图片方式隔离样式与链接，图表可点击切换适应宽度与原始大小。
 
-示例：[综合示例](test-samples/preview.md)、[图表示例](test-samples/mermaid.md)、[xmermaid 1.0 图表示例](test-samples/xmermaid.md)、[独立流程图](test-samples/flow.mmd)。
+示例：[综合示例](test-samples/preview.md)、[图表示例](test-samples/mermaid.md)、[xmermaid 1.1 图表示例](test-samples/xmermaid.md)、[独立流程图](test-samples/flow.mmd)。
 
-![xmermaid 1.0 新图表示例：看板与象限图](docs/images/preview-xmermaid-wide.png)
+![xmermaid 1.1 图表示例：看板与象限图](docs/images/preview-xmermaid-wide.png)
 
 ### MathJax 公式
 
@@ -251,7 +253,7 @@ try {
 | 脚本 | 验证内容 |
 | --- | --- |
 | `tests/webview.ps1` | 在独立 WPF 窗口中按宿主 `IViewer` 契约加载插件，检查优先级与扩展名判断、Markdown/图表/公式/独立 `.mmd`、本地图片（含 URL 编码空格）、超限提示、侧栏跳转，以及加载过程中关闭面板的安全性 |
-| `tests/browser.js` | Playwright 检查按需加载、双引擎图表覆盖、xmermaid 1.0 新图表别名、公式数量、`.mmd`/`.mermaid`、重复标题锚点、侧栏与窄屏行为、错误隔离与安全拦截、源码/原始大小切换以及明暗主题 |
+| `tests/browser.js` | Playwright 检查按需加载、双引擎图表覆盖、xmermaid 1.1 新图表别名、公式数量、`.mmd`/`.mermaid`、重复标题锚点、侧栏与窄屏行为、错误隔离与安全拦截、源码/原始大小切换以及明暗主题 |
 | `tests/quicklook.ps1` | 在真实 QuickLook 进程中通过 Toggle/Switch 打开 15 种扩展名，核对 Plus 页面地址与图表数量 |
 
 ## 项目结构
@@ -309,6 +311,13 @@ npx --yes serve docs
 
 ## 更新日志
 
+### v1.4.0（2026-12-17）
+
+- 发布 [v1.4.0](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus/releases/tag/v1.4.0)：升级 xmermaid 到 1.1.1，支持 32 类原生图表（新增 `usecase`、`railroad`），同步 ESM 与 WASM。
+- 适配 xmermaid 1.1 的 WASM 初始化流程，显式初始化本地 WASM 地址。
+- 插件元数据 `Version` 提升到 6，程序集版本更新为 1.4.0.0。
+- 补充 QuickLook 重启与内置 MarkdownViewer 接管的排查说明。
+
 ### 2026-12-16
 
 - 发布 [v1.3.0](https://github.com/evangwt/QuickLook.Plugin.MarkdownViewerPlus/releases/tag/v1.3.0)，提供 `.qlplugin` 安装包与 `.sha256` 校验文件。
@@ -329,7 +338,7 @@ npx --yes serve docs
 | DOMPurify | 3.5.1 | HTML 白名单清理 | Apache-2.0 / MPL-2.0 |
 | highlight.js | 11.9.0 | 代码高亮 | BSD-3-Clause |
 | Mermaid | 随 `Resources/js/mermaid.min.js` 分发 | 图表回退渲染 | MIT |
-| xmermaid | 1.0.0 | 主图表渲染引擎（含 WASM） | MIT |
+| xmermaid | 1.1.1 | 主图表渲染引擎（含 WASM） | MIT |
 | MathJax | 4.0.6 | TeX 公式排版（SVG 输出） | Apache-2.0 |
 | github-markdown-css | 5.8.1 | 页面基础样式 | MIT |
 | highlight.js GitHub 主题 | 随 `highlight-github.min.css` 分发 | 代码块亮色主题 | MIT |
@@ -339,6 +348,15 @@ npx --yes serve docs
 ## 常见问题（FAQ）
 
 ### 按空格后仍由内置 MarkdownViewer 打开？
+
+先完全退出 QuickLook 再启动。插件运行中替换 DLL 不会改变当前进程已经加载的插件集合，必须重启。若重启后仍由内置插件接管，按以下顺序检查：
+
+1. 当前用户插件目录中的 `QuickLook.Plugin.Metadata.config` 是否存在，`Version` 是否为 6。
+2. `QuickLook.Plugin.MarkdownViewerPlus.dll` 的文件版本是否为 1.4.0.0。
+3. 插件扫描目录是否只保留一份 `QuickLook.Plugin.MarkdownViewerPlus` 文件夹。
+4. 是否存在其他 Markdown 插件或 `portable.lock` 指向了另一套用户数据目录。
+
+本机的验收测试已在真实 QuickLook 4.6 中打开 15 种 Markdown 扩展名，全部进入 `markdown.quicklook.invalid`，说明插件优先级和扩展名注册正确。若本机重启后仍看到内置预览，需检查是否启动了另一个安装位置或便携版实例。
 
 请确认插件已安装并完全退出、重新启动 QuickLook；本插件优先级最高，正常情况下会覆盖内置 MarkdownViewer。`.mm.md` 等 Markmap 文件按设计交给 Markmap 专用插件。如果提示缺少 WebView2 运行时，请安装 Microsoft Edge WebView2 Runtime。
 
